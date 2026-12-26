@@ -74,13 +74,13 @@ describe('icsExport.js - RFC 5545 iCalendar Generator', () => {
   });
 
   describe('extractTeamsFromMatch', () => {
-    it('extracts team numbers from RobotEvents v2 nested alliances array', () => {
+    it('extracts team numbers from RobotEvents v2 nested alliances array without grade code leak', () => {
       const match = {
         alliances: [
           {
             teams: [
-              { team: { id: 1, name: '79813J', code: '79813J' } },
-              { team: { id: 2, name: '12345A', code: '12345A' } }
+              { team: { id: 1, name: '79813J', code: 'MS' } },
+              { team: { id: 2, name: '12345A', code: 'ES' } }
             ]
           }
         ]

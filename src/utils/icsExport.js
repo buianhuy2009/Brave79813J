@@ -14,6 +14,8 @@
  * - Pure generation logic decoupled from browser DOM for SSR/test safety
  */
 
+import { resolveTeamNumber } from './viqrc.js';
+
 /**
  * Format a Date or date string to RFC 5545 UTC timestamp format: YYYYMMDDTHHMMSSZ
  * @param {Date | string | number} date 
@@ -113,23 +115,25 @@ export function foldLine(line, maxOctets = 75) {
  * @returns {string[]} Uppercased team numbers
  */
 export function extractTeamsFromMatch(match) {
-  if (!match) return [];
+  if (!match || typeof match !== 'object') return [];
   const teams = [];
 
   if (Array.isArray(match.alliances)) {
     for (const alliance of match.alliances) {
-      if (Array.isArray(alliance.teams)) {
+      if (alliance && Array.isArray(alliance.teams)) {
         for (const t of alliance.teams) {
+          if (!t) continue;
           const teamObj = t.team || t;
-          const num = teamObj?.number || teamObj?.code || teamObj?.name || (typeof teamObj === 'string' ? teamObj : null);
-          if (num) teams.push(String(num).trim().toUpperCase());
+          const num = resolveTeamNumber(teamObj, t);
+          if (num) teams.push(num);
         }
       }
     }
   } else if (Array.isArray(match.teams)) {
     for (const t of match.teams) {
-      const num = t?.number || t?.code || t?.name || (typeof t === 'string' ? t : null);
-      if (num) teams.push(String(num).trim().toUpperCase());
+      if (!t) continue;
+      const num = resolveTeamNumber(t.team || t, t);
+      if (num) teams.push(num);
     }
   }
 

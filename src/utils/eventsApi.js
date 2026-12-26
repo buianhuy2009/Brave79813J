@@ -1,21 +1,25 @@
 /**
- * eventsApi.js - RobotEvents API v2 Client Service
- * 
- * Provides authenticated, cached, rate-limit resilient access to RobotEvents API v2
- * via local Vite dev proxy and Vercel Serverless Function (production).
- * 
+ * src/utils/eventsApi.js - RobotEvents API v2 Client Service
+ *
+ * Strictly routes 100% of browser requests through the server-side
+ * `/api/robotevents` proxy. Never reads, stores, or transmits any API key.
+ *
  * Features:
- * - Base URL: /api/robotevents
- * - In-memory caching with configurable TTL (default 30s)
- * - Inflight request coalescing (prevents duplicate parallel fetches)
- * - Exponential backoff retry on HTTP 429, 5xx, timeouts, and network glitches
- * - Abort timeout (default 10s) with external AbortSignal integration
- * - Specialized methods for VIQRC Level Up (Season 203, Program 41)
+ * - Date-windowed global event discovery (no region bias)
+ * - In-memory TTL caching (5m lists/metadata, 30s live division data, 10m season index)
+ * - Inflight request coalescing
+ * - Retry with exponential backoff & Retry-After support on 429/5xx
+ * - 12s per-request AbortController timeout
+ * - Controlled sequential pagination (batches of 2 pages)
  */
 
 export const ROBOTEVENTS_BASE_URL = '/api/robotevents';
 export const DEFAULT_PROGRAM_ID = 41; // VIQRC
 export const DEFAULT_SEASON_ID = 203;  // Level Up (2026-2027)
+
+export const LIST_CACHE_TTL = 5 * 60 * 1000;
+export const LIVE_CACHE_TTL = 30 * 1000;
+const INDEX_CACHE_TTL = 10 * 60 * 1000;
 
 /**
  * Custom error class wrapping API and network failures
@@ -46,14 +50,14 @@ export class ApiError extends Error {
   }
 }
 
-// In-memory cache store: Map<cacheKey, { data, timestamp, ttl }>
+// In-memory cache: Map<cacheKey, { data, timestamp, ttl }>
 export const apiCache = new Map();
 
-// Inflight requests store: Map<cacheKey, Promise<any>>
+// Inflight request coalescing: Map<cacheKey, Promise<any>>
 export const inflightRequests = new Map();
 
 /**
- * Clear the entire in-memory cache and inflight requests
+ * Clear the entire in-memory cache and inflight request map.
  */
 export function clearCache() {
   apiCache.clear();
@@ -61,8 +65,8 @@ export function clearCache() {
 }
 
 /**
- * Invalidate cached entries matching a prefix or pattern
- * @param {string} [pattern] - Substring to match in cache keys (omitted clears all)
+ * Invalidate cached entries matching a substring pattern (or clear all if omitted).
+ * @param {string} [pattern]
  */
 export function invalidateCache(pattern) {
   if (!pattern) {
@@ -77,7 +81,7 @@ export function invalidateCache(pattern) {
 }
 
 /**
- * Get internal cache and inflight statistics (useful for diagnostics and testing)
+ * Inspect cache & inflight request counts (useful for diagnostics/tests).
  */
 export function getCacheStats() {
   return {
@@ -88,14 +92,14 @@ export function getCacheStats() {
 }
 
 /**
- * Known array parameters that must use bracket notation in RobotEvents API
+ * Parameters that RobotEvents API v2 expects in bracket array notation.
  */
-const ARRAY_PARAMS = new Set(['program', 'season', 'level', 'sku', 'country', 'number', 'id']);
+const ARRAY_PARAMS = new Set(['program', 'season', 'level', 'sku', 'number', 'id']);
 
 /**
- * Serialize query parameters with array bracket support and deterministic key sorting
- * @param {Object} params 
- * @returns {string} Encoded query string without leading '?'
+ * Serialize query parameters with deterministic key sorting and bracket notation.
+ * @param {Object} params
+ * @returns {string}
  */
 export function serializeParams(params) {
   if (!params || typeof params !== 'object') return '';
@@ -108,11 +112,11 @@ export function serializeParams(params) {
 
     if (Array.isArray(value)) {
       const paramKey = key.endsWith('[]') ? key : `${key}[]`;
-      value.forEach(item => {
+      for (const item of value) {
         if (item !== undefined && item !== null && item !== '') {
           searchParams.append(paramKey, String(item));
         }
-      });
+      }
     } else if (ARRAY_PARAMS.has(key) && !key.endsWith('[]')) {
       searchParams.append(`${key}[]`, String(value));
     } else {
@@ -124,10 +128,24 @@ export function serializeParams(params) {
 }
 
 /**
- * Sleep helper respecting AbortSignal
- * @param {number} ms 
- * @param {AbortSignal} [signal] 
+ * Format a Date as YYYY-MM-DD in local calendar time.
+ * @param {Date|string|number} date
+ * @returns {string}
  */
+export function formatIsoDate(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function addDays(baseDate, days) {
+  const d = new Date(baseDate.getTime());
+  d.setDate(d.getDate() + days);
+  return d;
+}
+
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -135,21 +153,36 @@ function sleep(ms, signal) {
     }
     const timer = setTimeout(resolve, ms);
     if (signal) {
-      signal.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(new ApiError('Request aborted by caller', 0, null, ''));
-      }, { once: true });
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          reject(new ApiError('Request aborted by caller', 0, null, ''));
+        },
+        { once: true }
+      );
     }
   });
 }
 
-/**
- * Execute HTTP fetch with exponential backoff retry and timeout
- */
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return null;
+  const asSeconds = Number(headerVal);
+  if (Number.isFinite(asSeconds) && asSeconds > 0) {
+    return Math.min(asSeconds * 1000, 15000);
+  }
+  const parsedDate = Date.parse(headerVal);
+  if (Number.isFinite(parsedDate)) {
+    const diff = parsedDate - Date.now();
+    if (diff > 0) return Math.min(diff, 15000);
+  }
+  return null;
+}
+
 async function executeWithRetry(url, endpoint, {
-  timeoutMs = 10000,
-  retries = 3,
-  retryDelay = 1000,
+  timeoutMs = 12000,
+  retries = 2,
+  retryDelay = 800,
   signal = null
 } = {}) {
   let attempt = 0;
@@ -175,15 +208,13 @@ async function executeWithRetry(url, endpoint, {
       const response = await fetch(url, {
         method: 'GET',
         headers: {
-          'Accept': 'application/json'
+          Accept: 'application/json'
         },
         signal: controller.signal
       });
 
       clearTimeout(timeoutId);
-      if (signal) {
-        signal.removeEventListener('abort', onParentAbort);
-      }
+      if (signal) signal.removeEventListener('abort', onParentAbort);
 
       if (response.ok) {
         return await response.json();
@@ -205,32 +236,25 @@ async function executeWithRetry(url, endpoint, {
         ? (errorData.message || errorData.error)
         : `HTTP ${status}: ${response.statusText || 'Error fetching RobotEvents data'}`;
 
-      // 429 and 500-504 are transient and retryable
       const isRetryable = status === 429 || (status >= 500 && status <= 504);
       if (!isRetryable || attempt === retries) {
         throw new ApiError(errorMessage, status, errorData, endpoint);
       }
 
-      // Calculate retry delay with jitter and Retry-After header support
-      let delay = retryDelay * Math.pow(2, attempt) + Math.random() * 300;
+      let delay = retryDelay * Math.pow(2, attempt) + Math.random() * 250;
       if (status === 429) {
-        const retryAfter = response.headers?.get?.('retry-after');
-        if (retryAfter) {
-          const parsedSec = parseInt(retryAfter, 10);
-          if (!isNaN(parsedSec) && parsedSec > 0) {
-            delay = Math.min(parsedSec * 1000, 15000);
-          }
+        const retryHeader = response.headers?.get?.('retry-after');
+        const headerDelay = parseRetryAfterMs(retryHeader);
+        if (headerDelay !== null) {
+          delay = headerDelay;
         }
       }
 
-      attempt++;
+      attempt += 1;
       await sleep(delay, signal);
-
     } catch (err) {
       clearTimeout(timeoutId);
-      if (signal) {
-        signal.removeEventListener('abort', onParentAbort);
-      }
+      if (signal) signal.removeEventListener('abort', onParentAbort);
 
       if (err instanceof ApiError) {
         throw err;
@@ -240,37 +264,34 @@ async function executeWithRetry(url, endpoint, {
         throw new ApiError('Request aborted by caller', 0, null, endpoint);
       }
 
-      if (timeoutTriggered) {
-        if (attempt === retries) {
+      if (attempt === retries) {
+        if (timeoutTriggered) {
           throw new ApiError(`Request timeout of ${timeoutMs}ms exceeded for ${endpoint}`, 408, null, endpoint);
         }
-      } else {
-        if (attempt === retries) {
-          throw new ApiError(err.message || 'Network error fetching RobotEvents data', 0, null, endpoint);
-        }
+        throw new ApiError(err.message || 'Network error fetching RobotEvents data', 0, null, endpoint);
       }
 
-      const delay = retryDelay * Math.pow(2, attempt) + Math.random() * 300;
-      attempt++;
+      const delay = retryDelay * Math.pow(2, attempt) + Math.random() * 250;
+      attempt += 1;
       await sleep(delay, signal);
     }
   }
 }
 
 /**
- * Internal core fetch helper with in-memory caching and inflight coalescing
- * 
- * @param {string} endpoint - API path, e.g. '/events' or '/events/12345'
- * @param {Object} [params={}] - Query parameters
+ * Core fetch wrapper with in-memory TTL cache and inflight request coalescing.
+ *
+ * @param {string} endpoint - API path relative to `/api/robotevents`, e.g. '/events'
+ * @param {Object} [params={}]
  * @param {Object|number} [options={}] - Options object or ttlMs number
  * @returns {Promise<any>}
  */
 export async function fetchWithCache(endpoint, params = {}, options = {}) {
-  let ttlMs = 30000;
-  let timeoutMs = 10000;
+  let ttlMs = LIST_CACHE_TTL;
+  let timeoutMs = 12000;
   let forceRefresh = false;
-  let retries = 3;
-  let retryDelay = 1000;
+  let retries = 2;
+  let retryDelay = 800;
   let signal = null;
 
   if (typeof options === 'number') {
@@ -288,26 +309,22 @@ export async function fetchWithCache(endpoint, params = {}, options = {}) {
   const queryString = serializeParams(params);
   const cacheKey = queryString ? `${cleanEndpoint}?${queryString}` : cleanEndpoint;
 
-  // 1. Check in-memory cache
   if (!forceRefresh && ttlMs > 0) {
-    const cachedEntry = apiCache.get(cacheKey);
-    if (cachedEntry) {
-      const isFresh = (Date.now() - cachedEntry.timestamp) < cachedEntry.ttl;
-      if (isFresh) {
-        return cachedEntry.data;
+    const cached = apiCache.get(cacheKey);
+    if (cached) {
+      if (Date.now() - cached.timestamp < cached.ttl) {
+        return cached.data;
       }
       apiCache.delete(cacheKey);
     }
   }
 
-  // 2. Check inflight duplicate requests
   if (inflightRequests.has(cacheKey)) {
     return inflightRequests.get(cacheKey);
   }
 
-  // 3. Dispatch network request with coalescing
   const fullUrl = `${ROBOTEVENTS_BASE_URL}${cleanEndpoint}${queryString ? `?${queryString}` : ''}`;
-  
+
   const requestPromise = (async () => {
     try {
       const data = await executeWithRetry(fullUrl, cleanEndpoint, {
@@ -335,51 +352,196 @@ export async function fetchWithCache(endpoint, params = {}, options = {}) {
   return requestPromise;
 }
 
+/**
+ * Fetches paginated RobotEvents endpoints with `per_page: 250`,
+ * requesting subsequent pages in sequential batches of 2 up to `maxPages`.
+ *
+ * @param {string} endpoint
+ * @param {Object} [params={}]
+ * @param {Object} [options={}]
+ * @param {number} [maxPages=5]
+ * @returns {Promise<{ data: Array<any>, meta: Object|null }>}
+ */
+export async function fetchAllPages(endpoint, params = {}, options = {}, maxPages = 5) {
+  const perPage = params.per_page ?? 250;
+  const firstPage = await fetchWithCache(endpoint, { ...params, per_page: perPage, page: 1 }, options);
+  const merged = Array.isArray(firstPage?.data) ? [...firstPage.data] : [];
+  const lastPage = Number(firstPage?.meta?.last_page || 1);
+  const targetLast = Math.min(lastPage, maxPages);
+
+  for (let page = 2; page <= targetLast; page += 2) {
+    const batch = [];
+    for (let p = page; p <= Math.min(page + 1, targetLast); p += 1) {
+      batch.push(fetchWithCache(endpoint, { ...params, per_page: perPage, page: p }, options));
+    }
+    const results = await Promise.all(batch);
+    for (const res of results) {
+      if (Array.isArray(res?.data)) {
+        merged.push(...res.data);
+      }
+    }
+  }
+
+  return {
+    data: merged,
+    meta: firstPage?.meta ?? null
+  };
+}
+
 // =========================================================================
-// High-Level RobotEvents Endpoints
+// Global Event Discovery Endpoints
 // =========================================================================
 
 /**
- * Fetch list of events with filters (defaults to VIQRC Level Up)
+ * Fetch list of events (defaults to VIQRC Level Up Season 203).
  */
 export async function getEvents({
   program = [DEFAULT_PROGRAM_ID],
   season = [DEFAULT_SEASON_ID],
-  country,
-  region,
-  start,
-  end,
+  per_page = 100,
   page = 1,
-  per_page = 25,
-  sku,
   ...rest
 } = {}, options = {}) {
-  const queryParams = {
-    program,
-    season,
-    page,
-    per_page,
-    ...rest
-  };
-  if (country) queryParams.country = country;
-  if (region) queryParams.region = region;
-  if (start) queryParams.start = start;
-  if (end) queryParams.end = end;
-  if (sku) queryParams.sku = sku;
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
 
-  return fetchWithCache('/events', queryParams, options);
+  return fetchWithCache(
+    '/events',
+    { program, season, per_page, page, ...rest },
+    opts
+  );
 }
 
 /**
- * Fetch metadata for a single event
+ * Fetch events for a specific global date window.
+ * @param {'live'|'this_week'|'upcoming'|'recent'} windowKey
+ * @param {Object} [options={}]
+ */
+export async function getEventsByWindow(windowKey, options = {}) {
+  const now = options.now instanceof Date ? options.now : new Date();
+  const fetchOpts = { ttlMs: LIST_CACHE_TTL, ...options };
+  delete fetchOpts.now;
+
+  if (windowKey === 'live') {
+    const start = formatIsoDate(addDays(now, -3));
+    const end = formatIsoDate(addDays(now, 1));
+    const res = await getEvents({ start, end, per_page: 100 }, fetchOpts);
+    const bufferMs = 12 * 60 * 60 * 1000;
+    const nowMs = now.getTime();
+
+    const filtered = (res?.data || []).filter((event) => {
+      if (event?.ongoing) return true;
+      if (!event?.start || !event?.end) return false;
+      const startMs = Date.parse(event.start);
+      const endMs = Date.parse(event.end);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return false;
+      return nowMs >= startMs - bufferMs && nowMs <= endMs + bufferMs;
+    });
+
+    return {
+      data: filtered,
+      meta: res?.meta ?? null
+    };
+  }
+
+  if (windowKey === 'this_week') {
+    const day = now.getDay(); // 0=Sun, 1=Mon, ...
+    const diffToMonday = day === 0 ? -6 : 1 - day;
+    const monday = addDays(now, diffToMonday);
+    const sunday = addDays(monday, 6);
+    const res = await getEvents(
+      { start: formatIsoDate(monday), end: formatIsoDate(sunday), per_page: 100 },
+      fetchOpts
+    );
+    return { data: res?.data || [], meta: res?.meta ?? null };
+  }
+
+  if (windowKey === 'upcoming') {
+    const start = formatIsoDate(now);
+    const end = formatIsoDate(addDays(now, 60));
+    const res = await getEvents({ start, end, per_page: 100 }, fetchOpts);
+    return { data: res?.data || [], meta: res?.meta ?? null };
+  }
+
+  if (windowKey === 'recent') {
+    const start = formatIsoDate(addDays(now, -30));
+    const end = formatIsoDate(now);
+    const res = await getEvents({ start, end, per_page: 100 }, fetchOpts);
+    const sorted = [...(res?.data || [])].sort((a, b) => {
+      const ta = Date.parse(a?.start || '') || 0;
+      const tb = Date.parse(b?.start || '') || 0;
+      return tb - ta;
+    });
+    return { data: sorted, meta: res?.meta ?? null };
+  }
+
+  throw new ApiError(`Unknown event window: ${windowKey}`, 400, null, '/events');
+}
+
+/**
+ * Look up events by exact SKU.
+ */
+export async function getEventsBySku(sku, options = {}) {
+  const cleanSku = String(sku || '').trim().toUpperCase();
+  if (!cleanSku) throw new ApiError('SKU is required', 400, null, '/events');
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
+  return getEvents({ sku: [cleanSku], per_page: 25 }, opts);
+}
+
+/**
+ * Lazily fetches the full Season 203 event index for free-text global search.
+ * Cached 10 minutes in client memory; capped at 8 pages (2 at a time).
+ */
+export async function getSeasonEventIndex(options = {}) {
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: INDEX_CACHE_TTL, ...options };
+
+  return fetchAllPages(
+    '/events',
+    { program: [DEFAULT_PROGRAM_ID], season: [DEFAULT_SEASON_ID], per_page: 250 },
+    opts,
+    8
+  );
+}
+
+/**
+ * Resolves either a numeric event ID or a SKU string (e.g. "RE-VIQRC-26-5141")
+ * without causing a 404 on `/events/<SKU>`.
+ */
+export async function resolveEventByIdOrSku(idOrSku, options = {}) {
+  const raw = String(idOrSku ?? '').trim();
+  if (!raw) throw new ApiError('Event ID or SKU is required', 400, null, '/events');
+
+  if (/^\d+$/.test(raw)) {
+    const res = await getEvent(raw, options);
+    return res?.data || res || null;
+  }
+
+  const res = await getEventsBySku(raw, options);
+  return res?.data?.[0] || null;
+}
+
+// =========================================================================
+// Event Hub Endpoints
+// =========================================================================
+
+/**
+ * Fetch metadata for a single numeric event ID.
  */
 export async function getEvent(eventId, options = {}) {
   if (!eventId) throw new ApiError('Event ID is required', 400, null, '/events');
-  return fetchWithCache(`/events/${eventId}`, {}, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
+  return fetchWithCache(`/events/${eventId}`, {}, opts);
 }
 
 /**
- * Fetch divisions for an event (extracted from event metadata and sorted by order)
+ * Fetch divisions for an event, sorted by `order`.
  */
 export async function getEventDivisions(eventId, options = {}) {
   if (!eventId) throw new ApiError('Event ID is required', 400, null, '/events');
@@ -391,95 +553,97 @@ export async function getEventDivisions(eventId, options = {}) {
 }
 
 /**
- * Fetch matches schedule and results for an event division
+ * Fetch all matches for an event division (live 30s TTL, paginated).
  */
-export async function getEventMatches(eventId, divisionId, { page = 1, per_page = 250, ...params } = {}, options = {}) {
+export async function getEventMatches(eventId, divisionId, params = {}, options = {}) {
   if (!eventId) throw new ApiError('Event ID is required', 400, null, '/events');
   if (!divisionId) throw new ApiError('Division ID is required', 400, null, `/events/${eventId}/divisions`);
-
-  return fetchWithCache(`/events/${eventId}/divisions/${divisionId}/matches`, {
-    page,
-    per_page,
-    ...params
-  }, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIVE_CACHE_TTL, ...options };
+  return fetchAllPages(`/events/${eventId}/divisions/${divisionId}/matches`, params, opts);
 }
 
 /**
- * Fetch qualification rankings for an event division
+ * Fetch all rankings for an event division (live 30s TTL, paginated).
  */
-export async function getEventRankings(eventId, divisionId, { page = 1, per_page = 250, ...params } = {}, options = {}) {
+export async function getEventRankings(eventId, divisionId, params = {}, options = {}) {
   if (!eventId) throw new ApiError('Event ID is required', 400, null, '/events');
   if (!divisionId) throw new ApiError('Division ID is required', 400, null, `/events/${eventId}/divisions`);
-
-  return fetchWithCache(`/events/${eventId}/divisions/${divisionId}/rankings`, {
-    page,
-    per_page,
-    ...params
-  }, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIVE_CACHE_TTL, ...options };
+  return fetchAllPages(`/events/${eventId}/divisions/${divisionId}/rankings`, params, opts);
 }
 
 /**
- * Fetch skills challenge standings for an event
+ * Fetch all skills records for an event (live 30s TTL, paginated).
  */
-export async function getEventSkills(eventId, { page = 1, per_page = 250, ...params } = {}, options = {}) {
+export async function getEventSkills(eventId, params = {}, options = {}) {
   if (!eventId) throw new ApiError('Event ID is required', 400, null, '/events');
-
-  return fetchWithCache(`/events/${eventId}/skills`, {
-    page,
-    per_page,
-    ...params
-  }, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIVE_CACHE_TTL, ...options };
+  return fetchAllPages(`/events/${eventId}/skills`, params, opts);
 }
 
 /**
- * Fetch awards list for an event
+ * Fetch awards for an event (live 30s TTL).
  */
 export async function getEventAwards(eventId, options = {}) {
   if (!eventId) throw new ApiError('Event ID is required', 400, null, '/events');
-
-  return fetchWithCache(`/events/${eventId}/awards`, {}, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIVE_CACHE_TTL, ...options };
+  return fetchWithCache(`/events/${eventId}/awards`, { per_page: 250 }, opts);
 }
 
 /**
- * Fetch registered teams list for an event
+ * Fetch all registered teams for an event (list 5m TTL, paginated).
  */
-export async function getEventTeams(eventId, { page = 1, per_page = 250, ...params } = {}, options = {}) {
+export async function getEventTeams(eventId, params = {}, options = {}) {
   if (!eventId) throw new ApiError('Event ID is required', 400, null, '/events');
-
-  return fetchWithCache(`/events/${eventId}/teams`, {
-    page,
-    per_page,
-    ...params
-  }, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
+  return fetchAllPages(`/events/${eventId}/teams`, params, opts);
 }
 
+// =========================================================================
+// Team Endpoints
+// =========================================================================
+
 /**
- * Fetch team profile by either team number (e.g. "79813J") or numeric internal ID
+ * Fetch team profile by team number (e.g. "79813J") or numeric internal ID.
  */
 export async function getTeam(teamNumberOrId, options = {}) {
   if (!teamNumberOrId) throw new ApiError('Team identifier is required', 400, null, '/teams');
 
-  const strIdentifier = String(teamNumberOrId).trim();
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
+  const program = opts.program || DEFAULT_PROGRAM_ID;
+  const identifier = String(teamNumberOrId).trim();
 
-  // If contains letters, it is definitely a team number
-  if (/[a-zA-Z]/.test(strIdentifier)) {
-    const res = await fetchWithCache('/teams', {
-      number: strIdentifier,
-      program: options.program || DEFAULT_PROGRAM_ID
-    }, options);
+  if (/[a-zA-Z]/.test(identifier)) {
+    const res = await fetchWithCache(
+      '/teams',
+      { number: [identifier.toUpperCase()], program: [program] },
+      opts
+    );
     return res?.data?.[0] || null;
   }
 
-  // Numeric: try by ID first, fall back to number search
   try {
-    const res = await fetchWithCache(`/teams/${strIdentifier}`, {}, options);
-    return res?.data || res;
+    const res = await fetchWithCache(`/teams/${identifier}`, {}, opts);
+    return res?.data || res || null;
   } catch (err) {
     if (err.status === 404) {
-      const searchRes = await fetchWithCache('/teams', {
-        number: strIdentifier,
-        program: options.program || DEFAULT_PROGRAM_ID
-      }, options);
+      const searchRes = await fetchWithCache(
+        '/teams',
+        { number: [identifier], program: [program] },
+        opts
+      );
       return searchRes?.data?.[0] || null;
     }
     throw err;
@@ -487,71 +651,38 @@ export async function getTeam(teamNumberOrId, options = {}) {
 }
 
 /**
- * Fetch match history for a team
+ * Fetch events registered for a team in a season (defaults to Level Up Season 203).
+ */
+export async function getTeamEvents(teamId, seasonId = DEFAULT_SEASON_ID, options = {}) {
+  if (!teamId) throw new ApiError('Team ID is required', 400, null, '/teams');
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
+  const params = { per_page: 100 };
+  if (seasonId) params.season = [seasonId];
+  return fetchWithCache(`/teams/${teamId}/events`, params, opts);
+}
+
+/**
+ * Fetch match history for a team.
  */
 export async function getTeamMatches(teamId, params = {}, options = {}) {
   if (!teamId) throw new ApiError('Team ID is required', 400, null, '/teams');
-  return fetchWithCache(`/teams/${teamId}/matches`, params, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIVE_CACHE_TTL, ...options };
+  return fetchWithCache(`/teams/${teamId}/matches`, params, opts);
 }
 
 /**
- * Fetch skills records for a team
+ * Fetch skills records for a team in a season.
  */
 export async function getTeamSkills(teamId, seasonId = DEFAULT_SEASON_ID, options = {}) {
   if (!teamId) throw new ApiError('Team ID is required', 400, null, '/teams');
-  const params = {};
-  if (seasonId) params.season = seasonId;
-  return fetchWithCache(`/teams/${teamId}/skills`, params, options);
-}
-
-/**
- * Fetch rankings records for a team
- */
-export async function getTeamRankings(teamId, seasonId = DEFAULT_SEASON_ID, options = {}) {
-  if (!teamId) throw new ApiError('Team ID is required', 400, null, '/teams');
-  const params = {};
-  if (seasonId) params.season = seasonId;
-  return fetchWithCache(`/teams/${teamId}/rankings`, params, options);
-}
-
-/**
- * Fetch active and upcoming events in Vietnam (convenience helper for Vietnam auto-pull)
- */
-export async function getActiveVietnamEvents(options = {}) {
-  try {
-    const res = await getEvents({
-      program: [DEFAULT_PROGRAM_ID],
-      season: [DEFAULT_SEASON_ID],
-      region: 'Vietnam',
-      per_page: 50
-    }, options);
-
-    const now = new Date();
-    const bufferMs = 12 * 60 * 60 * 1000; // 12h buffer
-
-    const activeEvents = (res?.data || []).filter(event => {
-      if (event.ongoing) return true;
-      if (!event.start || !event.end) return false;
-      const startDate = new Date(event.start);
-      const endDate = new Date(event.end);
-      return (now.getTime() >= startDate.getTime() - bufferMs) &&
-             (now.getTime() <= endDate.getTime() + bufferMs);
-    });
-
-    return {
-      allVietnamEvents: res?.data || [],
-      activeEvents,
-      meta: res?.meta || null
-    };
-  } catch (err) {
-    console.warn('[eventsApi] Failed to fetch Vietnam events:', err.message);
-    return { allVietnamEvents: [], activeEvents: [], meta: null };
-  }
-}
-
-/**
- * Fetch global season skills standings (useful for World Skills Simulator)
- */
-export async function getSeasonSkills(seasonId = DEFAULT_SEASON_ID, params = {}, options = {}) {
-  return fetchWithCache(`/seasons/${seasonId}/skills`, params, options);
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIVE_CACHE_TTL, ...options };
+  const params = { per_page: 100 };
+  if (seasonId) params.season = [seasonId];
+  return fetchWithCache(`/teams/${teamId}/skills`, params, opts);
 }

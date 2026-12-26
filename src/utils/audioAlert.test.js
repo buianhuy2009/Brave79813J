@@ -243,11 +243,38 @@ describe('audioAlert.js - Unit Tests', () => {
 
     it('matchIncludesTeam performs case-insensitive comparison', () => {
       const match = {
-        alliances: [{ teams: [{ team: { name: '79813J' } }] }]
+        alliances: [{ teams: [{ team: { name: '79813J', code: 'MS' } }] }]
       };
+      expect(getMatchTeamNumbers(match)).toEqual(['79813J']);
       expect(matchIncludesTeam(match, '79813j')).toBe(true);
       expect(matchIncludesTeam(match, ' 79813J ')).toBe(true);
+      expect(matchIncludesTeam(match, 'MS')).toBe(false);
       expect(matchIncludesTeam(match, '1111A')).toBe(false);
+    });
+
+    it('treats scored: false matches with score > 0 as already scored and prefers non-practice matches', () => {
+      const schedule = [
+        {
+          id: 10, round: 1, matchnum: 1, name: 'Practice #1', scored: false,
+          alliances: [{ score: 0, teams: [{ team: { name: '79813J', code: 'MS' } }] }]
+        },
+        {
+          id: 11, round: 2, matchnum: 1, name: 'Quals #1', scored: false,
+          alliances: [{ score: 117, teams: [{ team: { name: '79813J', code: 'MS' } }] }]
+        },
+        {
+          id: 12, round: 2, matchnum: 2, name: 'Quals #2', scored: false,
+          alliances: [{ score: 0, teams: [{ team: { name: '79813J', code: 'MS' } }] }]
+        }
+      ];
+
+      expect(getCurrentOrNextMatch(schedule).id).toBe(12);
+      expect(findUpcomingTeamMatch(schedule, '79813J').id).toBe(12);
+
+      // Fallback to practice only when all unscored matches are practice
+      const practiceOnly = [schedule[0]];
+      expect(getCurrentOrNextMatch(practiceOnly).id).toBe(10);
+      expect(findUpcomingTeamMatch(practiceOnly, '79813J').id).toBe(10);
     });
   });
 

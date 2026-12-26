@@ -2,7 +2,8 @@ import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig(({ mode }) => {
-  // Load all environment variables including non-VITE_ server secrets
+  // Load server-side ROBOTEVENTS_API_KEY strictly for the Vite dev/preview proxy.
+  // Never expose this key to client bundles via `define` or `VITE_` prefixes.
   const env = loadEnv(mode, process.cwd(), '');
   const apiKey = env.ROBOTEVENTS_API_KEY || process.env.ROBOTEVENTS_API_KEY || '';
 
@@ -35,9 +36,15 @@ export default defineConfig(({ mode }) => {
         proxyReq.setHeader('Accept', 'application/json');
         proxyReq.setHeader('User-Agent', 'LevelUp-VexIQ-Calculator/1.0-dev');
       });
-      proxy.on('proxyRes', (proxyRes) => {
-        // Enforce edge-cache header parity with Vercel serverless proxy
-        proxyRes.headers['cache-control'] = 'public, s-maxage=30, stale-while-revalidate=60';
+      proxy.on('proxyRes', (proxyRes, req) => {
+        // Route-aware cache-control parity with api/robotevents.js
+        const reqPath = (req.url || '').split('?')[0].replace(/\/+$/, '');
+        const isLiveEndpoint = /\/(matches|rankings|skills|awards)$/.test(reqPath);
+        if (proxyRes.statusCode >= 200 && proxyRes.statusCode < 300) {
+          proxyRes.headers['cache-control'] = isLiveEndpoint
+            ? 'public, s-maxage=30, stale-while-revalidate=60'
+            : 'public, s-maxage=300, stale-while-revalidate=600';
+        }
       });
       proxy.on('error', (err, _req, res) => {
         console.error('[Vite Dev Proxy Error]:', err.message);

@@ -1,158 +1,203 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { 
-  Play, 
-  Pause, 
-  RotateCcw, 
-  Volume2, 
-  VolumeX, 
-  Maximize2, 
-  Minimize2, 
-  Flag, 
-  Clock, 
-  Bell, 
-  Sparkles,
-  RotateCcw as ResetIcon,
+import {
+  Play,
+  Pause,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+  Maximize2,
+  Minimize2,
+  Flag,
+  Clock,
+  Bell,
+  Rewind,
   FastForward,
-  Rewind
+  Check
 } from 'lucide-react';
-import { translations } from '../constants/translations';
+
+const MATCH_START_OFFSET = 5.0;
+const MATCH_LENGTH = 60.0;
+const DEFAULT_DURATION = 75.4;
+
+const COPY = {
+  en: {
+    title: 'Match Timer',
+    timeLeft: 'Remaining',
+    start: 'Start',
+    pause: 'Pause',
+    reset: 'Reset',
+    recordStopTime: 'Record Stop Time',
+    phaseCountdown: 'Countdown',
+    phaseDriver1: 'Driver 1',
+    phaseSwitch: 'Driver Switch 35s–25s',
+    phaseDriver2: 'Driver 2',
+    phaseFinal: 'Final 10s',
+    phaseFinished: 'Match Finished',
+    switchBanner: 'Switch Drivers (35s–25s)',
+    recordedToast: (sec) => `Recorded ${sec}s stop time to Calculator.`,
+    shortcuts: 'Space Play/Pause · 0 Reset · ←/→ ±5s · F Fullscreen',
+    mute: 'Mute',
+    unmute: 'Unmute',
+    fullscreen: 'Fullscreen',
+    exitFullscreen: 'Exit fullscreen'
+  },
+  vi: {
+    title: 'Đồng hồ trận đấu',
+    timeLeft: 'Còn lại',
+    start: 'Bắt đầu',
+    pause: 'Tạm dừng',
+    reset: 'Đặt lại',
+    recordStopTime: 'Lưu thời gian dừng',
+    phaseCountdown: 'Đếm ngược',
+    phaseDriver1: 'Người lái 1',
+    phaseSwitch: 'Đổi tay lái 35s–25s',
+    phaseDriver2: 'Người lái 2',
+    phaseFinal: '10 giây cuối',
+    phaseFinished: 'Hết giờ',
+    switchBanner: 'Đổi tay điều khiển (35s–25s)',
+    recordedToast: (sec) => `Đã chuyển ${sec}s thời gian dừng sang Máy tính điểm.`,
+    shortcuts: 'Space Chạy/Dừng · 0 Đặt lại · ←/→ ±5s · F Toàn màn hình',
+    mute: 'Tắt tiếng',
+    unmute: 'Bật tiếng',
+    fullscreen: 'Toàn màn hình',
+    exitFullscreen: 'Thoát toàn màn hình'
+  }
+};
 
 export default function MatchTimer({ onRecordStopTime, lang = 'en' }) {
-  const t = translations[lang] || translations.en;
+  const c = COPY[lang] || COPY.en;
   const videoRef = useRef(null);
   const containerRef = useRef(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(75.4);
+  const [duration, setDuration] = useState(DEFAULT_DURATION);
   const [isMuted, setIsMuted] = useState(false);
-  const [volume, setVolume] = useState(1);
-  const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showRecordedToast, setShowRecordedToast] = useState(false);
-  const [lastRecordedSeconds, setLastRecordedSeconds] = useState(0);
+  const [recordedToast, setRecordedToast] = useState(null);
 
-  const MATCH_START_OFFSET = 5.0; // Seconds into video when match officially starts
-  const MATCH_LENGTH = 60.0;
+  const matchRemaining =
+    currentTime < MATCH_START_OFFSET
+      ? 60
+      : Math.max(0, Math.ceil(MATCH_LENGTH - (currentTime - MATCH_START_OFFSET)));
 
-  const getMatchTimeRemaining = () => {
-    if (currentTime < MATCH_START_OFFSET) return 60;
-    const elapsed = currentTime - MATCH_START_OFFSET;
-    return Math.max(0, Math.ceil(MATCH_LENGTH - elapsed));
-  };
-
-  const matchRemaining = getMatchTimeRemaining();
-
-  const getMatchPhase = () => {
+  const getPhase = () => {
     if (currentTime < MATCH_START_OFFSET) {
-      return { label: t.startingCountdown, color: 'bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40', pulse: true };
+      return {
+        label: c.phaseCountdown,
+        badgeClass: 'bg-warm-subtle text-warm-muted border-warm-border'
+      };
     }
     if (matchRemaining > 35) {
-      return { label: t.driver1Active, color: 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40', pulse: false };
+      return {
+        label: c.phaseDriver1,
+        badgeClass: 'bg-status-live/10 text-status-live border-status-live/30'
+      };
     }
-    if (matchRemaining >= 25 && matchRemaining <= 35) {
-      return { label: `⚠️ ${t.driverSwitchAlert}`, color: 'bg-amber-500 text-slate-950 font-black border-amber-400', pulse: true };
+    if (matchRemaining >= 25) {
+      return {
+        label: c.phaseSwitch,
+        badgeClass: 'bg-status-warn/15 text-status-warn border-status-warn/40 font-semibold'
+      };
     }
     if (matchRemaining > 10) {
-      return { label: t.driver2Active, color: 'bg-cyan-100 dark:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border-cyan-300 dark:border-cyan-500/40', pulse: false };
+      return {
+        label: c.phaseDriver2,
+        badgeClass: 'bg-terra-soft text-terra-text border-terra-border'
+      };
     }
     if (matchRemaining > 0) {
-      return { label: t.finalCountdown, color: 'bg-rose-500 text-white font-black border-rose-400', pulse: true };
+      return {
+        label: c.phaseFinal,
+        badgeClass: 'bg-status-danger/15 text-status-danger border-status-danger/40 font-semibold'
+      };
     }
-    return { label: t.matchComplete, color: 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700', pulse: false };
+    return {
+      label: c.phaseFinished,
+      badgeClass: 'bg-warm-subtle text-warm-muted border-warm-border'
+    };
   };
 
-  const phase = getMatchPhase();
-
-  const handleTimeUpdate = () => {
-    if (videoRef.current) {
-      setCurrentTime(videoRef.current.currentTime);
-    }
-  };
-
-  const handleLoadedMetadata = () => {
-    if (videoRef.current) {
-      setDuration(videoRef.current.duration || 75.4);
-    }
-  };
+  const phase = getPhase();
+  const isDriverSwitchWindow =
+    currentTime >= MATCH_START_OFFSET && matchRemaining >= 25 && matchRemaining <= 35;
 
   const togglePlay = () => {
-    if (!videoRef.current) return;
+    const video = videoRef.current;
+    if (!video) return;
     if (isPlaying) {
-      videoRef.current.pause();
+      if (typeof video.pause === 'function') video.pause();
       setIsPlaying(false);
-    } else {
-      videoRef.current.play().then(() => {
-        setIsPlaying(true);
-      }).catch(err => {
-        console.error("Playback error:", err);
-      });
+    } else if (typeof video.play === 'function') {
+      Promise.resolve(video.play())
+        .then(() => setIsPlaying(true))
+        .catch(() => {});
     }
   };
 
   const handleReset = () => {
-    if (!videoRef.current) return;
-    videoRef.current.pause();
-    videoRef.current.currentTime = 0;
+    const video = videoRef.current;
+    if (video) {
+      if (typeof video.pause === 'function') video.pause();
+      video.currentTime = 0;
+    }
     setIsPlaying(false);
     setCurrentTime(0);
   };
 
   const handleSeekDelta = (deltaSeconds) => {
-    if (!videoRef.current) return;
-    const newTime = Math.max(0, Math.min(duration || 75.4, videoRef.current.currentTime + deltaSeconds));
-    videoRef.current.currentTime = newTime;
-    setCurrentTime(newTime);
+    const video = videoRef.current;
+    const baseTime = video ? video.currentTime : currentTime;
+    const nextTime = Math.max(0, Math.min(duration || DEFAULT_DURATION, baseTime + deltaSeconds));
+    if (video) {
+      video.currentTime = nextTime;
+    }
+    setCurrentTime(nextTime);
   };
 
   const toggleMute = () => {
-    if (!videoRef.current) return;
-    const newMuted = !isMuted;
-    videoRef.current.muted = newMuted;
-    setIsMuted(newMuted);
-  };
-
-  const handleVolumeChange = (e) => {
-    const val = parseFloat(e.target.value);
-    setVolume(val);
+    const nextMuted = !isMuted;
     if (videoRef.current) {
-      videoRef.current.volume = val;
-      videoRef.current.muted = val === 0;
-      setIsMuted(val === 0);
+      videoRef.current.muted = nextMuted;
     }
+    setIsMuted(nextMuted);
   };
 
   const toggleFullscreen = () => {
-    if (!containerRef.current) return;
+    const el = containerRef.current;
+    if (!el) return;
     if (!document.fullscreenElement) {
-      containerRef.current.requestFullscreen().then(() => {
-        setIsFullscreen(true);
-      }).catch(e => console.error(e));
-    } else {
-      document.exitFullscreen().then(() => {
-        setIsFullscreen(false);
-      }).catch(e => console.error(e));
+      if (typeof el.requestFullscreen === 'function') {
+        el.requestFullscreen()
+          .then(() => setIsFullscreen(true))
+          .catch(() => {});
+      }
+    } else if (typeof document.exitFullscreen === 'function') {
+      document
+        .exitFullscreen()
+        .then(() => setIsFullscreen(false))
+        .catch(() => {});
     }
   };
 
   useEffect(() => {
-    const onFsChange = () => {
-      setIsFullscreen(!!document.fullscreenElement);
-    };
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Keyboard Shortcuts:
-  // Space: play/pause
-  // 0: reset to beginning
-  // ArrowLeft: back 5s
-  // ArrowRight: forward 5s
-  // F: toggle fullscreen
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
-      
+      const tag = e.target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        e.target?.isContentEditable
+      ) {
+        return;
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
@@ -170,226 +215,236 @@ export default function MatchTimer({ onRecordStopTime, lang = 'en' }) {
         toggleFullscreen();
       }
     };
+
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPlaying, duration]);
+  }, [isPlaying, duration, currentTime]);
 
   const handleCaptureStopTime = () => {
-    if (videoRef.current) {
-      videoRef.current.pause();
-      setIsPlaying(false);
+    const video = videoRef.current;
+    if (video && typeof video.pause === 'function') {
+      video.pause();
     }
-    const rem = matchRemaining;
-    setLastRecordedSeconds(rem);
-    setShowRecordedToast(true);
-    setTimeout(() => setShowRecordedToast(false), 3000);
+    setIsPlaying(false);
 
-    if (onRecordStopTime) {
-      onRecordStopTime(rem);
+    const remaining = matchRemaining;
+    setRecordedToast(remaining);
+    setTimeout(() => setRecordedToast(null), 3000);
+
+    if (typeof onRecordStopTime === 'function') {
+      onRecordStopTime(remaining);
     }
   };
 
   return (
-    <div 
+    <div
       ref={containerRef}
-      className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl overflow-hidden shadow-2xl transition-all ${
-        isFullscreen ? 'fixed inset-0 z-50 rounded-none bg-black flex flex-col justify-between p-6' : ''
+      className={`max-w-3xl mx-auto bg-warm-surface border border-warm-border rounded-2xl overflow-hidden shadow-sm ${
+        isFullscreen ? 'fixed inset-0 max-w-none z-50 rounded-none flex flex-col justify-between' : ''
       }`}
     >
-      {/* Header bar */}
-      <div className="p-4 md:px-6 bg-slate-50 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-3 h-3 rounded-full bg-cyan-500 animate-pulse" />
-          <h2 className="font-extrabold text-slate-900 dark:text-white text-base md:text-lg">
-            {t.timerTitle}
+      {/* Header */}
+      <div className="px-5 py-3.5 border-b border-warm-border flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <Clock className="w-4 h-4 text-terra-text" />
+          <h2 className="font-serif text-lg font-semibold text-warm-ink">
+            {c.title}
           </h2>
         </div>
 
-        {/* Status Phase Badge */}
-        <div className={`px-3 py-1 rounded-full text-xs font-bold border transition-all ${phase.color} ${phase.pulse ? 'animate-pulse' : ''}`}>
+        <span
+          data-testid="timer-phase"
+          className={`px-3 py-1 rounded-full text-xs border transition-colors ${phase.badgeClass}`}
+        >
           {phase.label}
-        </div>
+        </span>
       </div>
 
-      {/* Main Video & HUD Display Area */}
-      <div className="relative aspect-video bg-black flex items-center justify-center overflow-hidden">
+      {/* Video & Tabular HUD */}
+      <div className="relative aspect-video bg-warm-ink flex items-center justify-center overflow-hidden">
         <video
           ref={videoRef}
           src="/assets/timer.mp4"
           playsInline
           preload="auto"
-          onTimeUpdate={handleTimeUpdate}
-          onLoadedMetadata={handleLoadedMetadata}
+          onTimeUpdate={() => {
+            if (videoRef.current) setCurrentTime(videoRef.current.currentTime);
+          }}
+          onLoadedMetadata={() => {
+            if (videoRef.current?.duration) {
+              setDuration(videoRef.current.duration);
+            }
+          }}
           onEnded={() => setIsPlaying(false)}
-          className="w-full h-full object-contain cursor-pointer"
           onClick={togglePlay}
+          className="w-full h-full object-contain cursor-pointer"
         />
 
-        {/* Large Digital Overlay HUD */}
-        <div className="absolute top-4 right-4 pointer-events-none bg-slate-950/80 backdrop-blur-md border border-slate-700/80 px-4 py-2 rounded-2xl shadow-xl flex items-center gap-3">
-          <Clock className="w-5 h-5 text-cyan-400" />
-          <div className="text-right">
-            <span className="text-[10px] uppercase tracking-wider text-slate-400 block font-semibold">
-              {t.timeLeft}
-            </span>
-            <span className="text-3xl md:text-4xl font-black font-mono tracking-tight text-white">
-              {matchRemaining}s
-            </span>
-          </div>
+        {/* Top-right Tabular HUD */}
+        <div className="absolute top-3.5 right-3.5 pointer-events-none bg-black/75 backdrop-blur-sm border border-white/15 px-3.5 py-2 rounded-xl text-right">
+          <span className="block text-[10px] uppercase tracking-wider text-white/70">
+            {c.timeLeft}
+          </span>
+          <span
+            data-testid="timer-remaining"
+            className="font-mono text-3xl sm:text-4xl font-bold tabular-nums text-white leading-none"
+          >
+            {matchRemaining}s
+          </span>
         </div>
 
-        {/* Driver Switch Banner Alert */}
-        {matchRemaining >= 25 && matchRemaining <= 35 && currentTime >= MATCH_START_OFFSET && (
-          <div className="absolute inset-x-4 top-16 md:top-20 flex justify-center pointer-events-none animate-bounce">
-            <div className="bg-amber-500 text-slate-950 font-black px-6 py-2.5 rounded-2xl shadow-2xl flex items-center gap-2 text-sm md:text-base border-2 border-white">
-              <Bell className="w-5 h-5 animate-spin" />
-              <span>{t.driverSwitchAlert}</span>
+        {/* Driver Switch Alert Banner (35s–25s) */}
+        {isDriverSwitchWindow && (
+          <div className="absolute inset-x-4 top-4 sm:top-5 flex justify-center pointer-events-none">
+            <div className="px-4 py-2 rounded-xl bg-status-warn text-white text-xs sm:text-sm font-semibold shadow-lg inline-flex items-center gap-2">
+              <Bell className="w-4 h-4" />
+              <span>{c.switchBanner}</span>
             </div>
           </div>
         )}
 
-        {/* Center Big Play Prompt when paused */}
+        {/* Centered Play Overlay When Paused */}
         {!isPlaying && (
           <button
             type="button"
             onClick={togglePlay}
-            className="absolute inset-0 flex items-center justify-center bg-black/40 hover:bg-black/25 transition-all group"
+            aria-label={c.start}
+            className="absolute inset-0 flex items-center justify-center bg-black/35 hover:bg-black/25 transition-colors group"
           >
-            <div className="w-20 h-20 rounded-full bg-cyan-500 text-slate-950 flex items-center justify-center shadow-2xl group-hover:scale-110 active:scale-95 transition-transform">
-              <Play className="w-10 h-10 ml-1.5" />
+            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-terra group-hover:bg-terra-hover text-white flex items-center justify-center shadow-xl group-hover:scale-105 active:scale-95 transition-all">
+              <Play className="w-8 h-8 ml-1 fill-current" />
             </div>
           </button>
         )}
       </div>
 
-      {/* Timer Controls Bar */}
-      <div className="p-4 md:p-6 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 space-y-4">
-        
-        {/* Progress scrub bar */}
-        <div className="relative">
-          <input
-            type="range"
-            min="0"
-            max={duration || 75.4}
-            step="0.1"
-            value={currentTime}
-            onChange={(e) => {
-              const newTime = parseFloat(e.target.value);
-              setCurrentTime(newTime);
-              if (videoRef.current) {
-                videoRef.current.currentTime = newTime;
-              }
-            }}
-            className="w-full h-2 bg-slate-200 dark:bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-500"
-          />
-        </div>
+      {/* Controls */}
+      <div className="p-4 sm:p-5 bg-warm-surface border-t border-warm-border space-y-3.5">
+        {/* Scrubber */}
+        <input
+          type="range"
+          min="0"
+          max={duration || DEFAULT_DURATION}
+          step="0.1"
+          value={currentTime}
+          aria-label="Timer progress"
+          onChange={(e) => {
+            const next = parseFloat(e.target.value);
+            setCurrentTime(next);
+            if (videoRef.current) videoRef.current.currentTime = next;
+          }}
+          className="w-full h-1.5 bg-warm-subtle rounded-lg appearance-none cursor-pointer accent-terra"
+        />
 
-        {/* Main Controls Row */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          
-          {/* Main Playback & Seek */}
-          <div className="flex items-center gap-2">
+        {/* Single-row Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={togglePlay}
-              className={`flex items-center gap-2 px-5 py-2.5 rounded-2xl font-black transition-all shadow-md active:scale-95 text-sm ${
+              className={`min-h-[40px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-colors ${
                 isPlaying
-                  ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
-                  : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+                  ? 'bg-status-warn text-white hover:opacity-90'
+                  : 'bg-terra hover:bg-terra-hover text-white'
               }`}
             >
               {isPlaying ? (
                 <>
                   <Pause className="w-4 h-4" />
-                  <span>{t.pause}</span>
+                  <span>{c.pause}</span>
                 </>
               ) : (
                 <>
                   <Play className="w-4 h-4 fill-current" />
-                  <span>{t.startMatch}</span>
+                  <span>{c.start}</span>
                 </>
               )}
             </button>
 
-            {/* Reset (0 key) */}
             <button
               type="button"
               onClick={handleReset}
-              className="p-2.5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-all border border-slate-200 dark:border-slate-700"
-              title="Reset to 0 (Key: 0)"
+              title={`${c.reset} (0)`}
+              aria-label={c.reset}
+              className="min-h-[40px] min-w-[40px] px-3 py-2 rounded-xl bg-warm-subtle text-warm-ink border border-warm-border hover:border-terra-border transition-colors inline-flex items-center justify-center"
             >
               <RotateCcw className="w-4 h-4" />
             </button>
 
-            {/* Rewind 5s */}
             <button
               type="button"
               onClick={() => handleSeekDelta(-5)}
-              className="p-2.5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-all border border-slate-200 dark:border-slate-700 flex items-center gap-1 text-xs font-mono font-bold"
-              title="Back 5s (← key)"
+              title="-5s (←)"
+              className="min-h-[40px] px-3 py-2 rounded-xl bg-warm-subtle text-warm-ink border border-warm-border hover:border-terra-border transition-colors inline-flex items-center gap-1 text-xs font-mono font-medium"
             >
-              <Rewind className="w-4 h-4" />
+              <Rewind className="w-3.5 h-3.5" />
               <span>-5s</span>
             </button>
 
-            {/* FastForward 5s */}
             <button
               type="button"
               onClick={() => handleSeekDelta(5)}
-              className="p-2.5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-all border border-slate-200 dark:border-slate-700 flex items-center gap-1 text-xs font-mono font-bold"
-              title="Forward 5s (→ key)"
+              title="+5s (→)"
+              className="min-h-[40px] px-3 py-2 rounded-xl bg-warm-subtle text-warm-ink border border-warm-border hover:border-terra-border transition-colors inline-flex items-center gap-1 text-xs font-mono font-medium"
             >
               <span>+5s</span>
-              <FastForward className="w-4 h-4" />
+              <FastForward className="w-3.5 h-3.5" />
             </button>
 
-            {/* Stop Time capture button */}
             <button
               type="button"
               onClick={handleCaptureStopTime}
-              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-500/40 hover:bg-amber-500/25 font-bold text-xs active:scale-95 transition-all"
-              title="Record remaining seconds"
+              className="min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-medium text-terra-text bg-terra-soft border border-terra-border hover:bg-terra hover:text-white transition-colors inline-flex items-center gap-1.5"
             >
-              <Flag className="w-3.5 h-3.5 text-amber-500" />
-              <span>{t.recordStopTime} ({matchRemaining}s)</span>
+              <Flag className="w-3.5 h-3.5" />
+              <span>
+                {c.recordStopTime} ({matchRemaining}s)
+              </span>
             </button>
           </div>
 
-          {/* Volume & Fullscreen */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={toggleMute}
-              className="p-2.5 rounded-2xl bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-100"
+              aria-label={isMuted ? c.unmute : c.mute}
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-warm-subtle text-warm-ink border border-warm-border hover:border-terra-border transition-colors inline-flex items-center justify-center"
             >
-              {isMuted || volume === 0 ? <VolumeX className="w-4 h-4 text-rose-500" /> : <Volume2 className="w-4 h-4 text-cyan-500" />}
+              {isMuted ? (
+                <VolumeX className="w-4 h-4 text-status-danger" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-warm-muted" />
+              )}
             </button>
 
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="p-2.5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700 active:scale-95 transition-all"
-              title={isFullscreen ? "Exit Fullscreen" : "Fullscreen (F)"}
+              aria-label={isFullscreen ? c.exitFullscreen : c.fullscreen}
+              title={`${c.fullscreen} (F)`}
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-warm-subtle text-warm-ink border border-warm-border hover:border-terra-border transition-colors inline-flex items-center justify-center"
             >
-              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              {isFullscreen ? (
+                <Minimize2 className="w-4 h-4" />
+              ) : (
+                <Maximize2 className="w-4 h-4" />
+              )}
             </button>
           </div>
         </div>
 
-        {/* Shortcuts Helper Text */}
-        <div className="text-[11px] text-slate-400 text-center font-mono">
-          {t.timerShortcuts}
-        </div>
-
-        {/* Toast confirmation */}
-        {showRecordedToast && (
-          <div className="p-3 bg-amber-50 dark:bg-amber-500/20 border border-amber-200 dark:border-amber-500/40 rounded-2xl flex items-center justify-between text-amber-800 dark:text-amber-300 text-xs animate-fade-in font-medium">
-            <span className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-amber-500" />
-              <span>{t.stopTime}: <strong>{lastRecordedSeconds}s</strong> đã được chuyển sang máy tính điểm!</span>
-            </span>
+        {/* Recorded Toast */}
+        {recordedToast !== null && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-terra-soft border border-terra-border text-terra-text text-xs font-medium flex items-center gap-2">
+            <Check className="w-4 h-4 flex-shrink-0" />
+            <span>{c.recordedToast(recordedToast)}</span>
           </div>
         )}
+
+        {/* Quiet Shortcuts Hint */}
+        <p className="text-[11px] font-mono text-warm-muted text-center">
+          {c.shortcuts}
+        </p>
       </div>
     </div>
   );

@@ -1,16 +1,17 @@
 /**
  * src/utils/opr.js - VIQRC Cooperative Mean OPR (Offensive Power Rating) Engine
- * 
+ *
  * Implements regularized least-squares OPR calculation for VIQRC 2-team collaborative matches.
  * Normal equation formulation: (A^T A + lambda * I) * x = A^T * b
  * Solved via Gaussian elimination with partial pivoting in pure JS (zero external math dependencies).
- * 
- * Features:
- * - Robust schema parsing: RobotEvents API v2 nested alliance objects & flat match fixtures
- * - Regularization: lambda * I ensures bounded, unique solution on singular or disconnected alliance graphs
- * - Handles empty match sets, unplayed teams, solo alliances, and 0-score matches
- * - Guaranteed numerical stability: Zero NaNs, zero Infinities
+ *
+ * Uses shared VIQRC parsers from ./viqrc.js so:
+ * - Finished matches with `scored: false` and score > 0 are included.
+ * - Practice matches (`round === 1`) are excluded from official OPR and mean score.
+ * - Grade/program tokens ("MS", "ES", etc.) never replace team numbers.
  */
+
+import { isMatchScored, resolveTeamNumber, classifyMatchRound } from './viqrc.js';
 
 /**
  * Solves a square linear system A * x = b using Gaussian elimination with partial pivoting.
@@ -25,7 +26,6 @@ export function solveLinearSystem(A, b) {
     throw new Error(`Dimension mismatch: matrix is ${n}x${n} but vector has length ${b.length}`);
   }
 
-  // Create augmented matrix [A | b] using Float64Array for performance & precision
   const M = new Array(n);
   for (let i = 0; i < n; i++) {
     M[i] = new Float64Array(n + 1);
@@ -35,9 +35,7 @@ export function solveLinearSystem(A, b) {
     M[i][n] = b[i];
   }
 
-  // Forward elimination with partial pivoting
   for (let k = 0; k < n; k++) {
-    // Locate row with maximum pivot element in column k
     let maxRow = k;
     let maxVal = Math.abs(M[k][k]);
     for (let i = k + 1; i < n; i++) {
@@ -48,7 +46,6 @@ export function solveLinearSystem(A, b) {
       }
     }
 
-    // Row swap
     if (maxRow !== k) {
       const temp = M[k];
       M[k] = M[maxRow];
@@ -57,11 +54,9 @@ export function solveLinearSystem(A, b) {
 
     const pivot = M[k][k];
     if (Math.abs(pivot) < 1e-12) {
-      // Degenerate/singular column: cannot eliminate below, proceed to next
       continue;
     }
 
-    // Eliminate below pivot
     for (let i = k + 1; i < n; i++) {
       const factor = M[i][k] / pivot;
       M[i][k] = 0;
@@ -71,7 +66,6 @@ export function solveLinearSystem(A, b) {
     }
   }
 
-  // Back substitution
   const x = new Array(n).fill(0);
   for (let i = n - 1; i >= 0; i--) {
     let sum = M[i][n];
@@ -80,7 +74,6 @@ export function solveLinearSystem(A, b) {
     }
     const pivot = M[i][i];
     if (Math.abs(pivot) < 1e-12) {
-      // Indeterminate variable in singular subsystem falls back to 0
       x[i] = 0;
     } else {
       const val = sum / pivot;
@@ -93,7 +86,8 @@ export function solveLinearSystem(A, b) {
 
 /**
  * Normalizes any team representation (string, number, or object) to a clean team string key.
- * @param {string|number|Object} team 
+ * Rejects grade/program tokens via `resolveTeamNumber`.
+ * @param {string|number|Object} team
  * @returns {string|null}
  */
 export function normalizeTeamKey(team) {
@@ -103,81 +97,80 @@ export function normalizeTeamKey(team) {
     return trimmed.length > 0 ? trimmed : null;
   }
   if (typeof team === 'object') {
-    if (team.number != null) return String(team.number).trim();
-    if (team.name != null) return String(team.name).trim();
-    if (team.code != null) return String(team.code).trim();
-    if (team.team_name != null) return String(team.team_name).trim();
-    if (team.id != null) return String(team.id).trim();
+    const resolved = resolveTeamNumber(team);
+    if (resolved) return resolved;
+    if (team.team_name != null) {
+      const name = String(team.team_name).trim().toUpperCase();
+      if (name) return name;
+    }
+    if (team.id != null) {
+      const id = String(team.id).trim();
+      if (id) return id;
+    }
   }
   return null;
 }
 
 /**
- * Extracts scored status, match score, and participating team keys from a match object.
+ * Extracts scored status, round classification, match score, and participating team keys.
  * Supports both RobotEvents API v2 nested alliances and simplified test fixtures.
- * @param {Object} match 
- * @returns {{ isScored: boolean, score: number, teamKeys: string[] } | null}
+ * @param {Object} match
+ * @returns {{ isScored: boolean, roundType: 'practice'|'qual'|'finals', score: number, teamKeys: string[] } | null}
  */
 export function parseMatch(match) {
   if (!match || typeof match !== 'object') return null;
 
-  let isScored = false;
   let score = 0;
   let teamKeys = [];
+  const roundType = classifyMatchRound(match);
 
-  // Schema 1: Direct teams array (e.g., { teams: ['79813J', '12345A'], score: 60, scored: true })
   if (Array.isArray(match.teams)) {
     teamKeys = match.teams
-      .map(t => {
+      .map((t) => {
         if (t && typeof t === 'object' && t.team) return normalizeTeamKey(t.team);
         return normalizeTeamKey(t);
       })
       .filter(Boolean);
 
-    score = typeof match.score === 'number' ? match.score : 0;
-    isScored = match.scored !== undefined 
-      ? Boolean(match.scored) 
-      : (score > 0 || match.status === 'scored' || match.status === 'completed');
-  } 
-  // Schema 2: RobotEvents API v2 alliances array
-  else if (Array.isArray(match.alliances) && match.alliances.length > 0) {
+    score = typeof match.score === 'number' && Number.isFinite(match.score) ? match.score : 0;
+  } else if (Array.isArray(match.alliances) && match.alliances.length > 0) {
+    let maxScore = null;
     for (const alliance of match.alliances) {
       if (!alliance) continue;
-      const allianceScore = typeof alliance.score === 'number' ? alliance.score : 0;
+      if (typeof alliance.score === 'number' && Number.isFinite(alliance.score)) {
+        maxScore = maxScore === null ? alliance.score : Math.max(maxScore, alliance.score);
+      }
       const allianceTeams = Array.isArray(alliance.teams)
         ? alliance.teams
-            .map(t => {
+            .map((t) => {
               if (t && typeof t === 'object' && t.team) return normalizeTeamKey(t.team);
               return normalizeTeamKey(t);
             })
             .filter(Boolean)
         : [];
-
       if (allianceTeams.length > 0) {
         teamKeys.push(...allianceTeams);
-        score = allianceScore;
       }
     }
-
-    if (match.scored !== undefined) {
-      isScored = Boolean(match.scored);
-    } else if (match.status) {
-      isScored = match.status === 'scored' || match.status === 'completed';
-    } else {
-      isScored = typeof score === 'number' && score >= 0;
-    }
+    score = maxScore !== null
+      ? maxScore
+      : (typeof match.score === 'number' && Number.isFinite(match.score) ? match.score : 0);
   }
 
-  // Deduplicate teams within the match
+  let isScored = isMatchScored(match);
+  if (!isScored && (match.status === 'scored' || match.status === 'completed')) {
+    isScored = true;
+  }
+
   teamKeys = Array.from(new Set(teamKeys));
 
-  return { isScored, score, teamKeys };
+  return { isScored, roundType, score, teamKeys };
 }
 
 /**
  * Helper to round a floating point number to a given number of decimal places.
- * @param {number} num 
- * @param {number|null} [decimals=1] 
+ * @param {number} num
+ * @param {number|null} [decimals=1]
  * @returns {number}
  */
 export function roundTo(num, decimals = 1) {
@@ -188,16 +181,13 @@ export function roundTo(num, decimals = 1) {
 }
 
 /**
- * Calculates Cooperative Mean Offensive Power Rating (OPR) for VIQRC teamwork challenge matches.
- * 
- * Formulation: (A^T A + lambda * I) * x = A^T * b
- * 
- * @param {Array<string|number|Object>} [teams=[]] - List of registered teams (objects or identifiers)
- * @param {Array<Object>} [matches=[]] - List of matches (RobotEvents or fixture format)
- * @param {number|Object} [options=1e-4] - Regularization parameter lambda (default 1e-4) or options object
- * @param {number} [options.lambda=1e-4] - Ridge regularization parameter
- * @param {number|null} [options.decimals=1] - Decimal precision to round result (default 1, null for raw)
- * @returns {Record<string, number>} Map of team identifier -> OPR value
+ * Calculates Cooperative Mean Offensive Power Rating (OPR) for VIQRC teamwork matches.
+ * Excludes practice matches (`roundType === 'practice'`) and unscored matches.
+ *
+ * @param {Array<string|number|Object>} [teams=[]]
+ * @param {Array<Object>} [matches=[]]
+ * @param {number|Object} [options={}]
+ * @returns {Record<string, number>}
  */
 export function calculateOPR(teams = [], matches = [], options = {}) {
   let lambda = 1e-4;
@@ -210,7 +200,6 @@ export function calculateOPR(teams = [], matches = [], options = {}) {
     if (options.decimals !== undefined) decimals = options.decimals;
   }
 
-  // 1. Collect all declared team keys
   const teamKeySet = new Set();
   if (Array.isArray(teams)) {
     for (const t of teams) {
@@ -219,12 +208,11 @@ export function calculateOPR(teams = [], matches = [], options = {}) {
     }
   }
 
-  // 2. Parse matches and collect any additional teams from match records
   const parsedMatches = [];
   if (Array.isArray(matches)) {
     for (const m of matches) {
       const parsed = parseMatch(m);
-      if (parsed && parsed.isScored && parsed.teamKeys.length > 0) {
+      if (parsed && parsed.isScored && parsed.roundType !== 'practice' && parsed.teamKeys.length > 0) {
         parsedMatches.push(parsed);
         for (const k of parsed.teamKeys) {
           teamKeySet.add(k);
@@ -240,8 +228,6 @@ export function calculateOPR(teams = [], matches = [], options = {}) {
   const teamIndex = new Map();
   teamList.forEach((k, i) => teamIndex.set(k, i));
 
-  // 3. Construct normal equations (A^T A + lambda * I) * x = A^T * b
-  // G is n x n, y is n x 1
   const G = Array.from({ length: n }, () => new Float64Array(n));
   const y = new Float64Array(n);
 
@@ -259,15 +245,12 @@ export function calculateOPR(teams = [], matches = [], options = {}) {
     }
   }
 
-  // Apply ridge regularization lambda to the diagonal
   for (let i = 0; i < n; i++) {
     G[i][i] += lambda;
   }
 
-  // 4. Solve the linear system
   const x = solveLinearSystem(G, y);
 
-  // 5. Construct mapped result
   const result = {};
   for (let i = 0; i < n; i++) {
     const rawVal = x[i];
@@ -278,8 +261,8 @@ export function calculateOPR(teams = [], matches = [], options = {}) {
 }
 
 /**
- * Computes arithmetic mean score across all scored matches.
- * @param {Array<Object>} matches 
+ * Computes arithmetic mean score across scored non-practice matches.
+ * @param {Array<Object>} matches
  * @returns {number}
  */
 export function calculateMeanScore(matches = []) {
@@ -288,7 +271,7 @@ export function calculateMeanScore(matches = []) {
   let count = 0;
   for (const m of matches) {
     const parsed = parseMatch(m);
-    if (parsed && parsed.isScored) {
+    if (parsed && parsed.isScored && parsed.roundType !== 'practice') {
       totalScore += parsed.score;
       count++;
     }
@@ -298,7 +281,7 @@ export function calculateMeanScore(matches = []) {
 
 /**
  * Computes arithmetic mean across an OPR result mapping.
- * @param {Record<string, number>} oprMap 
+ * @param {Record<string, number>} oprMap
  * @returns {number}
  */
 export function calculateMeanOPR(oprMap = {}) {

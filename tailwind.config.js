@@ -8,28 +8,34 @@ export default {
   theme: {
     extend: {
       colors: {
-        vex: {
-          dark: '#0f172a',
-          card: '#1e293b',
-          border: '#334155',
-          primary: '#0284c7',
-          accent: '#38bdf8',
-          red: '#ef4444',
-          'red-light': '#f87171',
-          'red-dark': '#991b1b',
-          blue: '#3b82f6',
-          'blue-light': '#60a5fa',
-          'blue-dark': '#1e40af',
-          yellow: '#eab308',
-          'yellow-light': '#fde047',
-          'yellow-dark': '#a16207',
-        }
+        warm: {
+          bg: 'rgb(var(--bg-rgb) / <alpha-value>)',
+          surface: 'rgb(var(--surface-rgb) / <alpha-value>)',
+          subtle: 'rgb(var(--surface-subtle-rgb) / <alpha-value>)',
+          border: 'rgb(var(--border-rgb) / <alpha-value>)',
+          ink: 'rgb(var(--ink-rgb) / <alpha-value>)',
+          muted: 'rgb(var(--ink-muted-rgb) / <alpha-value>)',
+        },
+        terra: {
+          DEFAULT: 'rgb(var(--accent-rgb) / <alpha-value>)',
+          hover: 'rgb(var(--accent-hover-rgb) / <alpha-value>)',
+          text: 'rgb(var(--accent-text-rgb) / <alpha-value>)',
+          soft: 'var(--accent-soft)',
+          border: 'var(--accent-border)',
+        },
+        status: {
+          live: 'rgb(var(--positive-rgb) / <alpha-value>)',
+          warn: 'rgb(var(--warning-rgb) / <alpha-value>)',
+          danger: 'rgb(var(--danger-rgb) / <alpha-value>)',
+          partner: 'rgb(var(--partner-rgb) / <alpha-value>)',
+        },
       },
       fontFamily: {
+        serif: ['Newsreader', 'Georgia', 'serif'],
         sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
-        mono: ['JetBrains Mono', 'ui-monospace', 'monospace']
-      }
+        mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+      },
     },
   },
   plugins: [],
-}
+};

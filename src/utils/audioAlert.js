@@ -13,6 +13,8 @@
  * - Simulation helper: produces mock schedule evaluation for test mode (Feature #21 & Acceptance Criteria #64).
  */
 
+import { isMatchScored, resolveTeamNumber, classifyMatchRound } from './viqrc.js';
+
 // Musical constants
 export const ALERT_TONE_FREQUENCIES = Object.freeze({
   D5: 587.33, // First tone: D5 (587.33 Hz)
@@ -201,17 +203,34 @@ export async function playQueueAlertChime({ volume = 0.3 } = {}) {
  * @returns {string[]}
  */
 export function getMatchTeamNumbers(match) {
-  if (!match || !Array.isArray(match.alliances)) return [];
+  if (!match || typeof match !== 'object') return [];
+  const seen = new Set();
   const numbers = [];
-  for (const alliance of match.alliances) {
-    if (alliance && Array.isArray(alliance.teams)) {
-      for (const t of alliance.teams) {
-        const teamObj = t?.team;
-        const num = teamObj?.name || teamObj?.number || teamObj?.code || teamObj?.team_name || (typeof teamObj === 'string' ? teamObj : '');
-        if (num) numbers.push(String(num).trim().toUpperCase());
+
+  const add = (teamObj, wrapper) => {
+    const num = resolveTeamNumber(teamObj, wrapper);
+    if (num && !seen.has(num)) {
+      seen.add(num);
+      numbers.push(num);
+    }
+  };
+
+  if (Array.isArray(match.alliances)) {
+    for (const alliance of match.alliances) {
+      if (alliance && Array.isArray(alliance.teams)) {
+        for (const t of alliance.teams) {
+          if (!t) continue;
+          add(t.team ?? t, t);
+        }
       }
     }
+  } else if (Array.isArray(match.teams)) {
+    for (const t of match.teams) {
+      if (!t) continue;
+      add(t.team ?? t, t);
+    }
   }
+
   return numbers;
 }
 
@@ -231,9 +250,9 @@ export function matchIncludesTeam(match, teamNumber) {
 
 /**
  * Determines the currently active or next upcoming match on the field.
- * Priority:
- * 1. Match currently in progress (`started && !scored`)
- * 2. Earliest unscored match (`!scored`)
+ * Uses `isMatchScored` (handles RobotEvents `scored: false` with non-zero scores)
+ * and prefers non-practice matches if any exist, falling back to practice only
+ * if all unscored matches are practice.
  * 
  * @param {Array<Object>} matches 
  * @returns {Object|null}
@@ -241,20 +260,23 @@ export function matchIncludesTeam(match, teamNumber) {
 export function getCurrentOrNextMatch(matches) {
   if (!Array.isArray(matches) || matches.length === 0) return null;
 
+  const unscored = matches.filter(m => m && !isMatchScored(m));
+  if (unscored.length === 0) return null;
+
+  const nonPractice = unscored.filter(m => classifyMatchRound(m) !== 'practice');
+  const pool = nonPractice.length > 0 ? nonPractice : unscored;
+
   // 1. In-progress match
-  const inProgress = matches.find(m => m.started && !m.scored);
+  const inProgress = pool.find(m => Boolean(m.started));
   if (inProgress) return inProgress;
 
-  // 2. First unscored match
-  const firstUnscored = matches.find(m => !m.scored);
-  if (firstUnscored) return firstUnscored;
-
-  // All matches are scored
-  return null;
+  // 2. First unscored match in pool
+  return pool[0];
 }
 
 /**
  * Finds the earliest unscored match involving the target team.
+ * Uses `isMatchScored` and prefers non-practice matches when available.
  * 
  * @param {Array<Object>} matches 
  * @param {string} teamNumber 
@@ -263,7 +285,11 @@ export function getCurrentOrNextMatch(matches) {
 export function findUpcomingTeamMatch(matches, teamNumber) {
   if (!Array.isArray(matches) || !teamNumber) return null;
   const target = String(teamNumber).trim().toUpperCase();
-  return matches.find(m => !m.scored && matchIncludesTeam(m, target)) || null;
+  const unscoredForTeam = matches.filter(m => m && !isMatchScored(m) && matchIncludesTeam(m, target));
+  if (unscoredForTeam.length === 0) return null;
+
+  const nonPractice = unscoredForTeam.filter(m => classifyMatchRound(m) !== 'practice');
+  return nonPractice.length > 0 ? nonPractice[0] : unscoredForTeam[0];
 }
 
 /**

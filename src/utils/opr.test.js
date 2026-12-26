@@ -261,7 +261,44 @@ describe('VIQRC Cooperative OPR Engine', () => {
       expect(normalizeTeamKey({ name: '79813J' })).toBe('79813J');
       expect(normalizeTeamKey({ code: '79813J' })).toBe('79813J');
       expect(normalizeTeamKey({ id: 999 })).toBe('999');
+      expect(normalizeTeamKey({ name: '62626V', code: 'MS' })).toBe('62626V');
+      expect(normalizeTeamKey({ code: 'MS' })).toBe(null);
       expect(normalizeTeamKey(null)).toBe(null);
+    });
+
+    it('includes RobotEvents scored: false matches with non-zero scores and excludes practice rounds', () => {
+      const matches = [
+        {
+          round: 1,
+          scored: false,
+          alliances: [{ score: 999, teams: [{ team: { name: 'A', code: 'MS' } }, { team: { name: 'B', code: 'MS' } }] }]
+        },
+        {
+          round: 2,
+          scored: false,
+          alliances: [{ score: 60, teams: [{ team: { name: 'A', code: 'MS' } }, { team: { name: 'B', code: 'MS' } }] }]
+        },
+        {
+          round: 2,
+          scored: false,
+          alliances: [{ score: 80, teams: [{ team: { name: 'B', code: 'MS' } }, { team: { name: 'C', code: 'MS' } }] }]
+        },
+        {
+          round: 2,
+          scored: false,
+          alliances: [{ score: 100, teams: [{ team: { name: 'A', code: 'MS' } }, { team: { name: 'C', code: 'MS' } }] }]
+        }
+      ];
+
+      expect(parseMatch(matches[0]).roundType).toBe('practice');
+      expect(parseMatch(matches[1]).isScored).toBe(true);
+      expect(calculateMeanScore(matches)).toBe(80);
+
+      const opr = calculateOPR(['A', 'B', 'C'], matches);
+      expect(opr['A']).toBe(40);
+      expect(opr['B']).toBe(20);
+      expect(opr['C']).toBe(60);
+      expect(opr['MS']).toBeUndefined();
     });
   });
 

@@ -4,7 +4,7 @@
  *
  * Securely proxies requests to https://events.vex.com/api/v2,
  * injects ROBOTEVENTS_API_KEY bearer authorization,
- * enforces edge caching (s-maxage=30, stale-while-revalidate=60),
+ * enforces route-aware edge caching (30s live division data, 300s metadata/lists),
  * and validates paths against SSRF/traversal.
  */
 
@@ -90,20 +90,22 @@ export default async function handler(req, res) {
 
     clearTimeout(timeoutId);
 
-    // Forward Upstream Rate Limit Headers if present
+    // Forward Upstream Rate Limit & Retry Headers if present
     const rateLimitRemaining = upstreamRes.headers.get('x-ratelimit-remaining');
     if (rateLimitRemaining !== null) {
       res.setHeader('X-RateLimit-Remaining', rateLimitRemaining);
+    }
+    const retryAfterHeader = upstreamRes.headers.get('retry-after');
+    if (retryAfterHeader !== null) {
+      res.setHeader('Retry-After', retryAfterHeader);
     }
 
     // Handle Upstream Rate Limit (429)
     if (upstreamRes.status === 429) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      const retryAfter = upstreamRes.headers.get('retry-after');
-      if (retryAfter) res.setHeader('Retry-After', retryAfter);
       return sendJson(res, 429, {
         error: 'Rate limit exceeded on upstream RobotEvents API. Please wait before retrying.',
-        retryAfter: retryAfter || 60
+        retryAfter: retryAfterHeader || 60
       });
     }
 
@@ -122,9 +124,15 @@ export default async function handler(req, res) {
       });
     }
 
-    // Success (200 OK): Apply Edge Caching
+    // Success (200 OK): Apply Route-Aware Edge Caching
     const data = await upstreamRes.json();
-    res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=60');
+    const isLiveEndpoint = /\/(matches|rankings|skills|awards)$/.test(endpointPath);
+    res.setHeader(
+      'Cache-Control',
+      isLiveEndpoint
+        ? 'public, s-maxage=30, stale-while-revalidate=60'
+        : 'public, s-maxage=300, stale-while-revalidate=600'
+    );
     return sendJson(res, 200, data);
 
   } catch (err) {

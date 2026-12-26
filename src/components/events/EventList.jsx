@@ -1,1182 +1,938 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { 
-  Search, 
-  Calendar, 
-  MapPin, 
-  Star, 
-  Download, 
-  ExternalLink, 
-  RefreshCw, 
-  X, 
-  ChevronRight, 
-  Check, 
-  Copy, 
-  AlertCircle, 
-  Filter,
-  Sparkles,
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import {
+  Search,
+  RefreshCw,
+  Star,
+  MapPin,
+  Calendar,
+  Copy,
+  Check,
+  AlertCircle,
+  Globe,
+  X,
+  Users,
   Layers,
-  Flame,
-  Globe2,
-  Trophy,
-  Target,
-  GitCompare,
-  Bell
+  ChevronDown
 } from 'lucide-react';
-import { getEvents, getActiveVietnamEvents } from '../../utils/eventsApi';
-import { getFavorites, toggleFavorite, subscribeToStorage } from '../../utils/eventsStorage';
-import { exportEventCalendar } from '../../utils/icsExport';
-import { translations } from '../../constants/translations';
+import {
+  getEventsByWindow,
+  getEventsBySku,
+  getSeasonEventIndex,
+  getTeam,
+  getTeamEvents,
+  resolveEventByIdOrSku
+} from '../../utils/eventsApi';
+import {
+  getFavorites,
+  toggleFavorite,
+  subscribeToStorage
+} from '../../utils/eventsStorage';
 
-// VIQRC Level Up Benchmark World Skills Leaders
-export const WORLD_SKILLS_LEADERS = Object.freeze([
-  { rank: 1, team: '79813J', name: 'Team Brave', flag: '🇻🇳', country: 'Vietnam', driver: 96, prog: 84, total: 180 },
-  { rank: 2, team: '86995D', name: 'Falcon IQ', flag: '🇨🇳', country: 'China', driver: 92, prog: 82, total: 174 },
-  { rank: 3, team: '1512X', name: 'Hexagonal Artists', flag: '🇨🇳', country: 'China', driver: 90, prog: 80, total: 170 },
-  { rank: 4, team: '31269G', name: 'Templestowe IQ', flag: '🇦🇺', country: 'Australia', driver: 86, prog: 76, total: 162 },
-  { rank: 5, team: '2340E', name: 'Oxley Robotics', flag: '🇦🇺', country: 'Australia', driver: 82, prog: 72, total: 154 }
-]);
+const SKU_PATTERN = /^(RE|VE|IQ)-/i;
+const TEAM_NUMBER_PATTERN = /^\d{1,6}[A-Za-z]?$/;
+const MAX_FAVORITE_LOOKUPS = 15;
 
-// ============================================================================
-// Fallback Bilingual Dictionary (guarantees operation prior to M5 full merge)
-// ============================================================================
-const I18N = {
+const COPY = {
   en: {
-    pageTitle: 'VEX IQ Live Tournaments',
-    pageSubtitle: 'Real-time match tracking, qualification rankings, and cooperative OPR analytics for Level Up 2026–2027.',
-    searchPlaceholder: 'Search event name, SKU (RE-VIQRC...), city...',
+    title: 'Live Events',
+    subtitle: 'Global VEX IQ Level Up (2026–27) tournaments',
+    refresh: 'Refresh',
+    liveNow: 'Live Now',
+    thisWeek: 'This Week',
+    upcoming: 'Upcoming',
+    recent: 'Recent',
+    favorites: 'Favorites',
+    searchPlaceholder: 'Filter name, city, SKU, or Team #...',
+    searchBtn: 'Search',
     allCountries: 'All Countries',
-    filterAll: 'All',
-    filterLive: 'Live Now',
-    filterThisWeek: 'This Week',
-    filterUpcoming: 'Upcoming',
-    filterRecent: 'Recent',
-    filterFavorites: 'Favorites',
-    activeVietnamBadge: 'LIVE IN VIETNAM',
-    activeVietnamTitle: 'Tournament in Progress in Vietnam',
-    multipleVietnamTitle: 'Multiple Live Tournaments in Vietnam',
-    multipleVietnamDesc: 'Select an active tournament to view live match schedules and standings:',
-    openLiveHub: 'Open Tournament Hub',
-    viewAllVietnam: 'View Vietnam Events',
-    vietnamSpotlightTitle: 'Vietnam VEX IQ Circuit',
-    vietnamSpotlightDesc: '{count} tournaments scheduled for Level Up 2026–2027',
+    live: 'Live',
+    completed: 'Completed',
+    upcomingBadge: 'Upcoming',
+    division: 'Division',
     divisions: 'Divisions',
-    exportCalendar: 'Export Schedule (.ics)',
-    calendarExported: 'Calendar downloaded!',
-    copySku: 'Copy SKU',
-    skuCopied: 'Copied!',
-    noEventsFound: 'No tournaments found',
-    noEventsDesc: 'Try adjusting your search query, temporal filter, or country selection.',
-    clearFilters: 'Clear All Filters',
-    noFavoritesTitle: 'No Favorite Events Saved',
-    noFavoritesDesc: 'Click the star icon (⭐) on any event card to save tournaments here for quick access in the pit.',
-    browseAllEvents: 'Browse All Tournaments',
-    errorLoading: 'Unable to load tournament data from RobotEvents',
     retry: 'Retry',
-    showingCount: 'Showing {count} tournaments',
-    liveBadge: 'LIVE NOW',
-    todayBadge: 'TODAY',
-    upcomingBadge: 'UPCOMING',
-    completedBadge: 'COMPLETED'
+    clearSearch: 'Clear',
+    fallbackWeek: "No live events right now — showing this week's tournaments.",
+    fallbackUpcoming: 'No live events right now — showing upcoming tournaments.',
+    rateLimitError: 'RobotEvents rate limit reached (100 req/min). Please wait a moment and retry.',
+    genericError: 'Unable to load events right now. Please try again.',
+    noFavorites: 'No favorite events saved yet. Star any tournament to pin it here.',
+    noMatchesFilter: 'No tournaments match your current filter.',
+    noEventsWindow: 'No tournaments found in this window.',
+    noTeamEvents: (num) => `No Level Up events found for Team ${num}.`,
+    noSkuEvents: (sku) => `No event found with SKU "${sku}".`,
+    teamChip: (num) => `Events for Team ${num}`,
+    skuChip: (sku) => `SKU: ${sku}`,
+    globalChip: (q) => `All Season 203: "${q}"`,
+    copied: 'Copied SKU',
+    copySku: 'Copy SKU',
+    favoriteAdd: 'Add to favorites',
+    favoriteRemove: 'Remove from favorites',
+    countLabel: (n) => `${n} event${n === 1 ? '' : 's'}`
   },
   vi: {
-    pageTitle: 'Giải Đấu VEX IQ Trực Tiếp',
-    pageSubtitle: 'Theo dõi tỉ số trực tiếp, lịch thi đấu, xếp hạng và chỉ số OPR mùa giải Level Up 2026–2027.',
-    searchPlaceholder: 'Tìm theo tên giải, mã SKU (RE-VIQRC...), thành phố...',
+    title: 'Giải Đấu Trực Tiếp',
+    subtitle: 'Các giải VEX IQ Level Up (2026–27) toàn cầu',
+    refresh: 'Làm mới',
+    liveNow: 'Đang diễn ra',
+    thisWeek: 'Tuần này',
+    upcoming: 'Sắp tới',
+    recent: 'Gần đây',
+    favorites: 'Yêu thích',
+    searchPlaceholder: 'Tìm tên, thành phố, SKU, hoặc mã đội...',
+    searchBtn: 'Tìm',
     allCountries: 'Tất cả quốc gia',
-    filterAll: 'Tất cả',
-    filterLive: 'Đang diễn ra',
-    filterThisWeek: 'Tuần này',
-    filterUpcoming: 'Sắp tới',
-    filterRecent: 'Gần đây',
-    filterFavorites: 'Yêu thích',
-    activeVietnamBadge: 'ĐANG ĐẤU TẠI VIỆT NAM',
-    activeVietnamTitle: 'Giải đấu đang diễn ra tại Việt Nam',
-    multipleVietnamTitle: 'Nhiều giải đấu đang diễn ra tại Việt Nam',
-    multipleVietnamDesc: 'Chọn giải đấu hoặc bảng đấu để theo dõi trực tiếp:',
-    openLiveHub: 'Vào Trang Trực Tiếp',
-    viewAllVietnam: 'Xem các giải tại Việt Nam',
-    vietnamSpotlightTitle: 'Hệ thống giải VEX IQ Việt Nam',
-    vietnamSpotlightDesc: '{count} giải đấu đã đăng ký mùa giải Level Up 2026–2027',
+    live: 'Trực tiếp',
+    completed: 'Đã kết thúc',
+    upcomingBadge: 'Sắp tới',
+    division: 'Bảng đấu',
     divisions: 'Bảng đấu',
-    exportCalendar: 'Xuất lịch (.ics)',
-    calendarExported: 'Đã tải file lịch!',
-    copySku: 'Sao chép SKU',
-    skuCopied: 'Đã chép!',
-    noEventsFound: 'Không tìm thấy giải đấu nào',
-    noEventsDesc: 'Thử thay đổi từ khóa tìm kiếm, bộ lọc thời gian hoặc quốc gia.',
-    clearFilters: 'Xóa tất cả bộ lọc',
-    noFavoritesTitle: 'Chưa có giải đấu yêu thích',
-    noFavoritesDesc: 'Nhấn biểu tượng ngôi sao (⭐) trên thẻ giải đấu để lưu lại và truy cập nhanh trong khu vực thi đấu.',
-    browseAllEvents: 'Xem tất cả giải đấu',
-    errorLoading: 'Không thể tải dữ liệu giải đấu từ RobotEvents',
     retry: 'Thử lại',
-    showingCount: 'Hiển thị {count} giải đấu',
-    liveBadge: 'ĐANG ĐẤU',
-    todayBadge: 'HÔM NAY',
-    upcomingBadge: 'SẮP TỚI',
-    completedBadge: 'ĐÃ XONG'
+    clearSearch: 'Xóa',
+    fallbackWeek: 'Hiện không có giải đang diễn ra — hiển thị các giải trong tuần này.',
+    fallbackUpcoming: 'Hiện không có giải đang diễn ra — hiển thị các giải sắp tới.',
+    rateLimitError: 'Đã chạm giới hạn RobotEvents (100 req/phút). Vui lòng chờ một lát và thử lại.',
+    genericError: 'Không thể tải danh sách giải đấu. Vui lòng thử lại.',
+    noFavorites: 'Chưa có giải đấu yêu thích. Nhấn dấu sao để lưu giải tại đây.',
+    noMatchesFilter: 'Không có giải đấu phù hợp với bộ lọc hiện tại.',
+    noEventsWindow: 'Không tìm thấy giải đấu trong khoảng thời gian này.',
+    noTeamEvents: (num) => `Không tìm thấy giải Level Up cho đội ${num}.`,
+    noSkuEvents: (sku) => `Không tìm thấy giải với SKU "${sku}".`,
+    teamChip: (num) => `Giải của đội ${num}`,
+    skuChip: (sku) => `SKU: ${sku}`,
+    globalChip: (q) => `Toàn mùa 203: "${q}"`,
+    copied: 'Đã chép SKU',
+    copySku: 'Sao chép SKU',
+    favoriteAdd: 'Thêm yêu thích',
+    favoriteRemove: 'Bỏ yêu thích',
+    countLabel: (n) => `${n} giải đấu`
   }
 };
 
-// Recognized country flag emojis
-const COUNTRY_FLAGS = {
-  'Vietnam': '🇻🇳',
-  'United States': '🇺🇸',
-  'China': '🇨🇳',
-  'Australia': '🇦🇺',
-  'New Zealand': '🇳🇿',
-  'Canada': '🇨🇦',
-  'United Kingdom': '🇬🇧',
-  'Japan': '🇯🇵',
-  'Korea, Republic of': '🇰🇷',
-  'South Korea': '🇰🇷',
-  'Taiwan': '🇹🇼',
-  'Hong Kong': '🇭🇰',
-  'Thailand': '🇹🇭',
-  'Philippines': '🇵🇭',
-  'Mexico': '🇲🇽'
-};
-
-/**
- * Format date range cleanly for pit display
- */
-function formatEventDates(startStr, endStr, lang = 'en') {
-  if (!startStr) return '';
-  const start = new Date(startStr);
-  const end = endStr ? new Date(endStr) : start;
-  if (isNaN(start.getTime())) return startStr;
-
-  const startMonth = start.toLocaleDateString(lang === 'vi' ? 'vi-VN' : 'en-US', { month: 'short' });
-  const startDay = start.getDate();
-  const startYear = start.getFullYear();
-
-  if (!endStr || isNaN(end.getTime()) || start.toDateString() === end.toDateString()) {
-    return lang === 'vi' ? `${startDay} ${startMonth}, ${startYear}` : `${startMonth} ${startDay}, ${startYear}`;
+function getEventStatus(event, nowMs = Date.now()) {
+  if (!event) return 'upcoming';
+  if (event.ongoing) return 'live';
+  const startMs = Date.parse(event.start || '');
+  const endMs = Date.parse(event.end || event.start || '');
+  const bufferMs = 12 * 60 * 60 * 1000;
+  if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+    if (nowMs >= startMs - bufferMs && nowMs <= endMs + bufferMs) return 'live';
+    if (nowMs > endMs + bufferMs) return 'completed';
   }
-
-  const endMonth = end.toLocaleDateString(lang === 'vi' ? 'vi-VN' : 'en-US', { month: 'short' });
-  const endDay = end.getDate();
-  const endYear = end.getFullYear();
-
-  if (startYear === endYear) {
-    if (startMonth === endMonth) {
-      return lang === 'vi' 
-        ? `${startDay} – ${endDay} ${startMonth}, ${startYear}`
-        : `${startMonth} ${startDay} – ${endDay}, ${startYear}`;
-    }
-    return lang === 'vi'
-      ? `${startDay} ${startMonth} – ${endDay} ${endMonth}, ${startYear}`
-      : `${startMonth} ${startDay} – ${endMonth} ${endDay}, ${startYear}`;
-  }
-  return lang === 'vi'
-    ? `${startDay} ${startMonth}, ${startYear} – ${endDay} ${endMonth}, ${endYear}`
-    : `${startMonth} ${startDay}, ${startYear} – ${endMonth} ${endDay}, ${endYear}`;
+  return 'upcoming';
 }
 
-/**
- * Clean format location text: "City, Country"
- */
-function formatEventLocation(loc) {
-  if (!loc) return '';
-  const city = loc.city?.trim();
-  const region = loc.region?.trim();
-  const country = loc.country?.trim();
-
-  const parts = [];
-  if (city) parts.push(city);
-  if (region && region !== city && region !== country) parts.push(region);
-  if (country && country !== city) parts.push(country);
-
-  return parts.length > 0 ? parts.join(', ') : (loc.venue || 'Location TBA');
+function formatDateRange(start, end, lang) {
+  if (!start) return '';
+  const startDate = new Date(start);
+  if (Number.isNaN(startDate.getTime())) return '';
+  const locale = lang === 'vi' ? 'vi-VN' : 'en-US';
+  const fmt = new Intl.DateTimeFormat(locale, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric'
+  });
+  const startStr = fmt.format(startDate);
+  if (!end) return startStr;
+  const endDate = new Date(end);
+  if (Number.isNaN(endDate.getTime())) return startStr;
+  const sameDay =
+    startDate.getFullYear() === endDate.getFullYear() &&
+    startDate.getMonth() === endDate.getMonth() &&
+    startDate.getDate() === endDate.getDate();
+  if (sameDay) return startStr;
+  const sameYear = startDate.getFullYear() === endDate.getFullYear();
+  if (sameYear) {
+    const shortFmt = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' });
+    return `${shortFmt.format(startDate)} – ${fmt.format(endDate)}`;
+  }
+  return `${startStr} – ${fmt.format(endDate)}`;
 }
 
-/**
- * Calculate status badge and styling
- */
-function getEventStatus(event) {
-  if (event.ongoing) {
-    return { type: 'live', labelKey: 'liveBadge', isLive: true };
-  }
-  const now = new Date();
-  const start = event.start ? new Date(event.start) : null;
-  const end = event.end ? new Date(event.end) : start;
-
-  if (start && end) {
-    const bufferMs = 12 * 60 * 60 * 1000;
-    if (now.getTime() >= start.getTime() - bufferMs && now.getTime() <= end.getTime() + bufferMs) {
-      return { type: 'live', labelKey: 'liveBadge', isLive: true };
-    }
-    if (now.toDateString() === start.toDateString()) {
-      return { type: 'today', labelKey: 'todayBadge', isLive: false };
-    }
-    if (now.getTime() < start.getTime()) {
-      return { type: 'upcoming', labelKey: 'upcomingBadge', isLive: false };
-    }
-    if (now.getTime() > end.getTime()) {
-      return { type: 'completed', labelKey: 'completedBadge', isLive: false };
-    }
-  }
-  return { type: 'upcoming', labelKey: 'upcomingBadge', isLive: false };
+function formatLocationShort(event) {
+  const loc = event?.location || {};
+  return [loc.city, loc.region, loc.country].filter(Boolean).join(', ');
 }
 
-/**
- * EventList Component
- * 
- * Props:
- * - onSelectEvent: (event: Object) => void (callback when user clicks event card to open EventHub)
- * - lang: 'en' | 'vi' (defaults to 'en')
- * - initialCountry: string (optional preset country filter)
- */
-export default function EventList({ 
-  onSelectEvent, 
-  onSelectTeam,
-  onOpenSimulator,
-  onOpenCompare,
-  onOpenQueueAlert,
-  queueConfig,
-  lang = 'en', 
-  initialCountry = 'all' 
-}) {
-  // Localization dictionary with fallback
-  const t = useMemo(() => {
-    const parentDict = translations?.[lang] || translations?.en || {};
-    const fallbackDict = I18N[lang] || I18N.en;
-    // Local component strings take precedence over app-wide keys with the same name
-    // (e.g. global `filterAll` = "All Rules" for the Game Manual).
-    return { ...parentDict, ...fallbackDict };
-  }, [lang]);
+function matchesTextQuery(event, query) {
+  if (!query) return true;
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const loc = event?.location || {};
+  const haystack = [
+    event?.name,
+    event?.sku,
+    loc.city,
+    loc.region,
+    loc.country,
+    loc.venue
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(q);
+}
 
-  // Data states
+function getFriendlyErrorMessage(err, t) {
+  if (err?.isRateLimited?.() || err?.status === 429) {
+    return t.rateLimitError;
+  }
+  return err?.message || t.genericError;
+}
+
+function EventCardSkeleton() {
+  return (
+    <div
+      className="rounded-xl border border-warm-border bg-warm-surface p-4 flex flex-col gap-3 animate-pulse"
+      aria-hidden="true"
+    >
+      <div className="flex items-center justify-between">
+        <div className="h-5 w-16 rounded-full bg-warm-subtle" />
+        <div className="h-7 w-7 rounded-lg bg-warm-subtle" />
+      </div>
+      <div className="space-y-2">
+        <div className="h-5 w-11/12 rounded bg-warm-subtle" />
+        <div className="h-5 w-2/3 rounded bg-warm-subtle" />
+      </div>
+      <div className="space-y-1.5 mt-1">
+        <div className="h-3.5 w-3/4 rounded bg-warm-subtle" />
+        <div className="h-3.5 w-1/2 rounded bg-warm-subtle" />
+      </div>
+      <div className="flex items-center justify-between pt-2 mt-auto border-t border-warm-border">
+        <div className="h-5 w-28 rounded bg-warm-subtle" />
+        <div className="h-4 w-16 rounded bg-warm-subtle" />
+      </div>
+    </div>
+  );
+}
+
+export default function EventList({ onSelectEvent, lang = 'en' }) {
+  const t = COPY[lang] || COPY.en;
+
+  const [activeWindow, setActiveWindow] = useState('live');
   const [events, setEvents] = useState([]);
-  const [vietnamEvents, setVietnamEvents] = useState([]);
-  const [activeVietnamEvents, setActiveVietnamEvents] = useState([]);
-  const [selectedVietnamEvent, setSelectedVietnamEvent] = useState(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSearchingApi, setIsSearchingApi] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [fallbackNote, setFallbackNote] = useState('');
 
-  // Filter & Search states
-  const [searchQuery, setSearchQuery] = useState('');
-  const [temporalFilter, setTemporalFilter] = useState('all'); // 'all' | 'live' | 'this_week' | 'upcoming' | 'recent' | 'favorites'
-  const [countryFilter, setCountryFilter] = useState(initialCountry);
+  const [searchInput, setSearchInput] = useState('');
+  const [searchMode, setSearchMode] = useState(null); // null | { type: 'sku'|'team'|'global', query, teamName? }
+  const [searchResults, setSearchResults] = useState(null);
+  const [isSearching, setIsSearching] = useState(false);
 
-  // Favorites reactive state
-  const [favorites, setFavorites] = useState(() => getFavorites());
+  const [selectedCountry, setSelectedCountry] = useState('');
+  const [favoriteIds, setFavoriteIds] = useState(() => getFavorites().events || []);
+  const [copiedSku, setCopiedSku] = useState('');
 
-  // Interactive feedback states
-  const [copiedSku, setCopiedSku] = useState(null);
-  const [downloadingSku, setDownloadingSku] = useState(null);
+  const knownEventsRef = useRef(new Map());
+  const requestIdRef = useRef(0);
+  const initialFallbackDoneRef = useRef(false);
+  const tRef = useRef(t);
+  tRef.current = t;
 
-  // Subscribe to storage updates (cross-tab & same-tab reactivity)
+  const cacheKnownEvents = useCallback((list) => {
+    if (!Array.isArray(list)) return;
+    for (const ev of list) {
+      if (!ev) continue;
+      if (ev.id != null) knownEventsRef.current.set(String(ev.id), ev);
+      if (ev.sku) knownEventsRef.current.set(String(ev.sku).toUpperCase(), ev);
+    }
+  }, []);
+
   useEffect(() => {
-    const unsubscribe = subscribeToStorage((detail) => {
+    return subscribeToStorage((detail) => {
       if (!detail?.key || detail.key === 'vexiq_live_favorites') {
-        setFavorites(getFavorites());
+        setFavoriteIds(getFavorites().events || []);
       }
     });
-    return unsubscribe;
   }, []);
 
-  // Fetch initial data: active Vietnam events + worldwide Level Up events
-  const loadData = useCallback(async () => {
-    setIsLoading(true);
+  const loadFavoritesEvents = useCallback(async ({ forceRefresh = false } = {}) => {
+    const reqId = ++requestIdRef.current;
+    setLoading(true);
     setError(null);
-    try {
-      const [vnRes, worldwideRes] = await Promise.allSettled([
-        getActiveVietnamEvents(),
-        getEvents({ per_page: 100 })
-      ]);
+    setFallbackNote('');
 
-      // Surface API failures instead of silently showing "No tournaments found"
-      if (vnRes.status === 'rejected' && worldwideRes.status === 'rejected') {
-        throw worldwideRes.reason || vnRes.reason;
+    try {
+      const favIds = (getFavorites().events || []).slice(0, MAX_FAVORITE_LOOKUPS);
+      setFavoriteIds(getFavorites().events || []);
+
+      if (favIds.length === 0) {
+        if (reqId === requestIdRef.current) {
+          setEvents([]);
+          setLoading(false);
+        }
+        return;
       }
 
-      let vnAll = [];
-      let vnActive = [];
-      if (vnRes.status === 'fulfilled' && vnRes.value) {
-        vnAll = vnRes.value.allVietnamEvents || [];
-        vnActive = vnRes.value.activeEvents || [];
-        setVietnamEvents(vnAll);
-        setActiveVietnamEvents(vnActive);
-        if (vnActive.length > 0) {
-          setSelectedVietnamEvent(vnActive[0]);
+      const resolved = [];
+      const toFetch = [];
+
+      for (const idOrSku of favIds) {
+        const key = String(idOrSku).trim();
+        const cached =
+          knownEventsRef.current.get(key) ||
+          knownEventsRef.current.get(key.toUpperCase());
+        if (cached && !forceRefresh) {
+          resolved.push(cached);
+        } else {
+          toFetch.push(key);
         }
       }
 
-      let fetchedWorldwide = [];
-      if (worldwideRes.status === 'fulfilled' && worldwideRes.value?.data) {
-        fetchedWorldwide = worldwideRes.value.data;
+      if (toFetch.length > 0) {
+        const settled = await Promise.allSettled(
+          toFetch.map((id) => resolveEventByIdOrSku(id, { forceRefresh }))
+        );
+        for (const item of settled) {
+          if (item.status === 'fulfilled' && item.value) {
+            resolved.push(item.value);
+          }
+        }
       }
 
-      // Merge and deduplicate by SKU / ID, placing active Vietnam events at top
-      const eventMap = new Map();
-      vnActive.forEach(e => eventMap.set(e.sku || e.id, e));
-      vnAll.forEach(e => {
-        if (!eventMap.has(e.sku || e.id)) eventMap.set(e.sku || e.id, e);
-      });
-      fetchedWorldwide.forEach(e => {
-        if (!eventMap.has(e.sku || e.id)) eventMap.set(e.sku || e.id, e);
-      });
+      // Deduplicate by event id or sku
+      const seen = new Set();
+      const deduped = [];
+      for (const ev of resolved) {
+        const uid = String(ev.id ?? ev.sku);
+        if (!seen.has(uid)) {
+          seen.add(uid);
+          deduped.push(ev);
+        }
+      }
 
-      setEvents(Array.from(eventMap.values()));
+      cacheKnownEvents(deduped);
+      if (reqId === requestIdRef.current) {
+        setEvents(deduped);
+        setLoading(false);
+      }
     } catch (err) {
-      console.error('[EventList] Error loading events:', err);
-      setError(err.message || 'Failed to fetch tournaments');
-    } finally {
-      setIsLoading(false);
+      if (reqId === requestIdRef.current) {
+        setError(getFriendlyErrorMessage(err, tRef.current));
+        setEvents([]);
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [cacheKnownEvents]);
 
+  const loadWindow = useCallback(async (windowKey, { forceRefresh = false, allowFallback = false } = {}) => {
+    if (windowKey === 'favorites') {
+      await loadFavoritesEvents({ forceRefresh });
+      return;
+    }
+
+    const reqId = ++requestIdRef.current;
+    setLoading(true);
+    setError(null);
+    setFallbackNote('');
+
+    try {
+      const res = await getEventsByWindow(windowKey, { forceRefresh });
+      const list = Array.isArray(res?.data) ? res.data : [];
+      cacheKnownEvents(list);
+
+      if (allowFallback && windowKey === 'live' && list.length === 0) {
+        const weekRes = await getEventsByWindow('this_week', { forceRefresh });
+        const weekList = Array.isArray(weekRes?.data) ? weekRes.data : [];
+        cacheKnownEvents(weekList);
+
+        if (weekList.length > 0) {
+          if (reqId === requestIdRef.current) {
+            setActiveWindow('this_week');
+            setEvents(weekList);
+            setFallbackNote(tRef.current.fallbackWeek);
+            setLoading(false);
+          }
+          return;
+        }
+
+        const upcomingRes = await getEventsByWindow('upcoming', { forceRefresh });
+        const upcomingList = Array.isArray(upcomingRes?.data) ? upcomingRes.data : [];
+        cacheKnownEvents(upcomingList);
+
+        if (reqId === requestIdRef.current) {
+          setActiveWindow('upcoming');
+          setEvents(upcomingList);
+          setFallbackNote(tRef.current.fallbackUpcoming);
+          setLoading(false);
+        }
+        return;
+      }
+
+      if (reqId === requestIdRef.current) {
+        setEvents(list);
+        setLoading(false);
+      }
+    } catch (err) {
+      if (reqId === requestIdRef.current) {
+        setError(getFriendlyErrorMessage(err, tRef.current));
+        setEvents([]);
+        setLoading(false);
+      }
+    }
+  }, [cacheKnownEvents, loadFavoritesEvents]);
+
+  // Initial load with smart Live -> This Week -> Upcoming fallback
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    if (initialFallbackDoneRef.current) return;
+    initialFallbackDoneRef.current = true;
+    loadWindow('live', { allowFallback: true });
+  }, [loadWindow]);
 
-  // Handle Search Input & API SKU Lookup
+  const handleWindowChange = (windowKey) => {
+    setActiveWindow(windowKey);
+    setSearchMode(null);
+    setSearchResults(null);
+    setSelectedCountry('');
+    setFallbackNote('');
+    loadWindow(windowKey, { allowFallback: false });
+  };
+
+  const handleClearSearch = () => {
+    setSearchInput('');
+    setSearchMode(null);
+    setSearchResults(null);
+    setError(null);
+  };
+
   const handleSearchSubmit = async (e) => {
-    e?.preventDefault();
-    const query = searchQuery.trim();
-    if (!query) return;
+    e.preventDefault();
+    const query = searchInput.trim();
+    if (!query) {
+      handleClearSearch();
+      return;
+    }
 
-    // If query resembles a SKU (e.g. contains RE- or VE- or IQ), query API
-    if (/(RE|VE|IQ)-/i.test(query) || query.length >= 6) {
-      setIsSearchingApi(true);
-      try {
-        const res = await getEvents({ sku: query });
-        if (res?.data && res.data.length > 0) {
-          const newEvent = res.data[0];
-          setEvents(prev => {
-            const map = new Map();
-            map.set(newEvent.sku || newEvent.id, newEvent);
-            prev.forEach(item => {
-              if (!map.has(item.sku || item.id)) map.set(item.sku || item.id, item);
-            });
-            return Array.from(map.values());
-          });
+    const reqId = ++requestIdRef.current;
+    setIsSearching(true);
+    setError(null);
+    setFallbackNote('');
+    setSelectedCountry('');
+
+    try {
+      if (SKU_PATTERN.test(query)) {
+        const cleanSku = query.toUpperCase();
+        const res = await getEventsBySku(cleanSku);
+        const list = Array.isArray(res?.data) ? res.data : [];
+        cacheKnownEvents(list);
+        if (reqId === requestIdRef.current) {
+          setSearchMode({ type: 'sku', query: cleanSku });
+          setSearchResults(list);
+          setIsSearching(false);
         }
-      } catch (err) {
-        console.warn('[EventList] SKU search failed:', err.message);
-      } finally {
-        setIsSearchingApi(false);
+        return;
+      }
+
+      if (TEAM_NUMBER_PATTERN.test(query)) {
+        const cleanTeam = query.toUpperCase();
+        const team = await getTeam(cleanTeam);
+        if (!team?.id) {
+          if (reqId === requestIdRef.current) {
+            setSearchMode({ type: 'team', query: cleanTeam, teamName: '' });
+            setSearchResults([]);
+            setIsSearching(false);
+          }
+          return;
+        }
+        const res = await getTeamEvents(team.id);
+        const list = Array.isArray(res?.data) ? res.data : [];
+        cacheKnownEvents(list);
+        if (reqId === requestIdRef.current) {
+          setSearchMode({
+            type: 'team',
+            query: cleanTeam,
+            teamName: team.team_name || team.number || cleanTeam
+          });
+          setSearchResults(list);
+          setIsSearching(false);
+        }
+        return;
+      }
+
+      // Free-text global search across Season 203 index
+      const res = await getSeasonEventIndex();
+      const allSeasonEvents = Array.isArray(res?.data) ? res.data : [];
+      cacheKnownEvents(allSeasonEvents);
+      const matched = allSeasonEvents.filter((ev) => matchesTextQuery(ev, query));
+      if (reqId === requestIdRef.current) {
+        setSearchMode({ type: 'global', query });
+        setSearchResults(matched);
+        setIsSearching(false);
+      }
+    } catch (err) {
+      if (reqId === requestIdRef.current) {
+        setError(getFriendlyErrorMessage(err, t));
+        setSearchResults([]);
+        setIsSearching(false);
       }
     }
   };
 
-  // Toggle Favorite
-  const handleToggleFavorite = (event, e) => {
-    e?.stopPropagation();
-    const id = event.sku || event.id;
-    toggleFavorite('events', id);
+  const handleRefresh = () => {
+    if (searchMode) {
+      const fakeEvent = { preventDefault: () => {} };
+      handleSearchSubmit(fakeEvent);
+      return;
+    }
+    loadWindow(activeWindow, { forceRefresh: true, allowFallback: false });
   };
 
-  // Export Calendar (.ics)
-  const handleExportIcs = (event, e) => {
-    e?.stopPropagation();
-    const id = event.sku || event.id;
-    setDownloadingSku(id);
-    try {
-      exportEventCalendar(event, []);
-    } catch (err) {
-      console.error('[EventList] Calendar export failed:', err);
-    } finally {
-      setTimeout(() => setDownloadingSku(null), 1200);
+  const handleToggleFavorite = (e, event) => {
+    e.stopPropagation();
+    const id = event?.id ?? event?.sku;
+    if (!id) return;
+    toggleFavorite('events', id);
+    const updated = getFavorites().events || [];
+    setFavoriteIds(updated);
+    if (activeWindow === 'favorites' && !searchMode) {
+      setEvents((prev) =>
+        prev.filter((ev) => {
+          const idStr = String(ev.id ?? '');
+          const skuStr = String(ev.sku ?? '');
+          return updated.includes(idStr) || (skuStr && updated.includes(skuStr));
+        })
+      );
     }
   };
 
-  // Copy SKU
-  const handleCopySku = (sku, e) => {
-    e?.stopPropagation();
+  const handleCopySku = async (e, sku) => {
+    e.stopPropagation();
     if (!sku) return;
     try {
-      navigator.clipboard.writeText(sku);
+      await navigator.clipboard?.writeText(sku);
       setCopiedSku(sku);
-      setTimeout(() => setCopiedSku(null), 1500);
+      setTimeout(() => {
+        setCopiedSku((prev) => (prev === sku ? '' : prev));
+      }, 1500);
     } catch {
-      // fallback
+      // Ignore clipboard failures in restricted environments
     }
   };
 
-  // Extract unique countries for filter dropdown
-  const availableCountries = useMemo(() => {
-    const countrySet = new Set(['Vietnam', 'United States', 'China', 'Australia', 'New Zealand', 'Canada']);
-    events.forEach(e => {
-      if (e.location?.country) countrySet.add(e.location.country);
-    });
-    return Array.from(countrySet).sort((a, b) => {
-      if (a === 'Vietnam') return -1;
-      if (b === 'Vietnam') return 1;
-      return a.localeCompare(b);
-    });
-  }, [events]);
+  const isEventFavorited = useCallback(
+    (event) => {
+      if (!event) return false;
+      const idStr = event.id != null ? String(event.id) : '';
+      const skuStr = event.sku ? String(event.sku) : '';
+      return Boolean(
+        (idStr && favoriteIds.includes(idStr)) ||
+          (skuStr && favoriteIds.includes(skuStr))
+      );
+    },
+    [favoriteIds]
+  );
 
-  // Temporal & Text Filtering Logic
-  const filteredEvents = useMemo(() => {
-    const now = new Date();
-    const query = searchQuery.trim().toLowerCase();
+  // Source list before country/text filtering
+  const sourceEvents = useMemo(
+    () => (searchMode ? (searchResults || []) : events),
+    [searchMode, searchResults, events]
+  );
 
-    // Calculate Week start (Monday) and Week end (Sunday)
-    const currentDay = now.getDay();
-    const diffToMonday = (currentDay + 6) % 7;
-    const weekStart = new Date(now);
-    weekStart.setDate(now.getDate() - diffToMonday);
-    weekStart.setHours(0, 0, 0, 0);
-
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
-    weekEnd.setHours(23, 59, 59, 999);
-
-    return events.filter(event => {
-      // 1. Country Filter
-      if (countryFilter !== 'all') {
-        const eventCountry = (event.location?.country || '').toLowerCase();
-        const targetCountry = countryFilter.toLowerCase();
-        if (eventCountry !== targetCountry) {
-          // Check region fallback (e.g. region='Vietnam')
-          const eventRegion = (event.location?.region || '').toLowerCase();
-          if (eventRegion !== targetCountry) return false;
-        }
+  // Purely alphabetical country dropdown (zero hardcoded default or pin-to-top)
+  const countries = useMemo(() => {
+    const set = new Set();
+    for (const ev of sourceEvents) {
+      const c = ev?.location?.country;
+      if (c && String(c).trim()) {
+        set.add(String(c).trim());
       }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [sourceEvents]);
 
-      // 2. Temporal Filter
-      const isFav = favorites.events.includes(event.sku) || favorites.events.includes(String(event.id));
-      if (temporalFilter === 'favorites') {
-        if (!isFav) return false;
-      } else if (temporalFilter === 'live') {
-        const status = getEventStatus(event);
-        if (!status.isLive) return false;
-      } else if (temporalFilter === 'this_week') {
-        if (!event.start) return false;
-        const start = new Date(event.start);
-        const end = event.end ? new Date(event.end) : start;
-        const inWeek = (start <= weekEnd && end >= weekStart);
-        if (!inWeek) return false;
-      } else if (temporalFilter === 'upcoming') {
-        if (!event.start) return false;
-        const start = new Date(event.start);
-        if (start <= now && !event.ongoing) return false;
-      } else if (temporalFilter === 'recent') {
-        if (!event.end) return false;
-        const end = new Date(event.end);
-        if (end >= now || event.ongoing) return false;
+  // Instant client-side filtering (0 extra API calls while typing)
+  const displayedEvents = useMemo(() => {
+    const activeQuery = searchMode ? '' : searchInput.trim();
+    return sourceEvents.filter((ev) => {
+      if (selectedCountry && String(ev?.location?.country || '').trim() !== selectedCountry) {
+        return false;
       }
-
-      // 3. Text Search Query
-      if (query) {
-        const nameMatch = (event.name || '').toLowerCase().includes(query);
-        const skuMatch = (event.sku || '').toLowerCase().includes(query);
-        const cityMatch = (event.location?.city || '').toLowerCase().includes(query);
-        const venueMatch = (event.location?.venue || '').toLowerCase().includes(query);
-        const regionMatch = (event.location?.region || '').toLowerCase().includes(query);
-        const countryMatch = (event.location?.country || '').toLowerCase().includes(query);
-        const divisionsMatch = (event.divisions || []).some(d => (d.name || '').toLowerCase().includes(query));
-
-        if (!nameMatch && !skuMatch && !cityMatch && !venueMatch && !regionMatch && !countryMatch && !divisionsMatch) {
-          return false;
-        }
+      if (activeQuery && !matchesTextQuery(ev, activeQuery)) {
+        return false;
       }
-
       return true;
     });
-  }, [events, countryFilter, temporalFilter, searchQuery, favorites]);
+  }, [sourceEvents, selectedCountry, searchInput, searchMode]);
 
-  // Counts for filter pills
-  const counts = useMemo(() => {
-    let live = 0;
-    let favoritesCount = 0;
+  const windowOptions = [
+    { id: 'live', label: t.liveNow },
+    { id: 'this_week', label: t.thisWeek },
+    { id: 'upcoming', label: t.upcoming },
+    { id: 'recent', label: t.recent },
+    { id: 'favorites', label: t.favorites, count: favoriteIds.length }
+  ];
 
-    events.forEach(e => {
-      if (getEventStatus(e).isLive) live++;
-      if (favorites.events.includes(e.sku) || favorites.events.includes(String(e.id))) {
-        favoritesCount++;
-      }
-    });
-
-    return {
-      total: events.length,
-      live,
-      favorites: favoritesCount
-    };
-  }, [events, favorites]);
+  const isBusy = loading || isSearching;
 
   return (
-    <div className="w-full flex flex-col space-y-6 pb-12">
-      
-      {/* ==================================================================== */}
-      {/* Hero Header & Quick Summary */}
-      {/* ==================================================================== */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
+    <div className="space-y-6">
+      {/* Calm Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider bg-cyan-100 dark:bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-500/30">
-              <Sparkles className="w-3 h-3 text-cyan-500" />
-              <span>Level Up 2026–2027</span>
-            </span>
-            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              • VIQRC
-            </span>
-          </div>
-          <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight">
-            {t.pageTitle}
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-2xl mt-0.5">
-            {t.pageSubtitle}
-          </p>
+          <h1 className="font-serif text-2xl sm:text-3xl font-semibold tracking-tight text-warm-ink">
+            {t.title}
+          </h1>
+          <p className="mt-1 text-sm text-warm-muted">{t.subtitle}</p>
         </div>
 
-        {/* Refresh & Quick Stats Button */}
-        <div className="flex items-center gap-2 self-start sm:self-center">
-          <button
-            type="button"
-            onClick={loadData}
-            disabled={isLoading}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 shadow-sm transition-all disabled:opacity-50"
-            title="Refresh event feed"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>{isLoading ? '...' : (lang === 'vi' ? 'Làm mới' : 'Refresh')}</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={handleRefresh}
+          disabled={isBusy}
+          className="self-start sm:self-auto inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-warm-border bg-warm-surface hover:bg-warm-subtle text-sm font-medium text-warm-ink disabled:opacity-50 transition-colors"
+        >
+          <RefreshCw className={`w-4 h-4 ${isBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+          <span>{t.refresh}</span>
+        </button>
       </div>
 
-      {/* ==================================================================== */}
-      {/* Vietnam Priority Ambient Banner & Multi-Event Picker */}
-      {/* ==================================================================== */}
-      {activeVietnamEvents.length > 0 ? (
-        <section 
-          aria-label="Active Vietnam Tournaments"
-          className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-rose-500/10 via-amber-500/10 to-cyan-500/10 border-2 border-rose-500/40 dark:border-rose-500/30 p-4 sm:p-5 shadow-lg shadow-rose-500/5 backdrop-blur-sm"
+      {/* Controls Card: Temporal Filter Pills + Search + Country */}
+      <div className="rounded-xl border border-warm-border bg-warm-surface p-3.5 sm:p-4 space-y-3.5">
+        {/* Temporal Window Pills */}
+        <div
+          role="group"
+          aria-label="Event timeframe"
+          className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
         >
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-            
-            {/* Banner Left Info */}
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-2">
-                <span className="relative flex h-3 w-3">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-3 w-3 bg-rose-500"></span>
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[11px] font-black uppercase tracking-wider bg-rose-500 text-white shadow-sm shadow-rose-500/30">
-                  {t.activeVietnamBadge} 🇻🇳
-                </span>
-                <span className="text-xs font-bold text-rose-700 dark:text-rose-400">
-                  {activeVietnamEvents.length > 1 ? t.multipleVietnamTitle : t.activeVietnamTitle}
-                </span>
-              </div>
-
-              {/* Title & Venue */}
-              <div>
-                <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white leading-tight">
-                  {selectedVietnamEvent?.name || activeVietnamEvents[0]?.name}
-                </h3>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300 mt-1">
-                  <span className="inline-flex items-center gap-1 font-semibold">
-                    <MapPin className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                    <span>
-                      {selectedVietnamEvent?.location?.venue || selectedVietnamEvent?.location?.city || 'Vietnam'}
-                    </span>
-                  </span>
-                  <span>•</span>
-                  <span className="inline-flex items-center gap-1">
-                    <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span>{formatEventDates(selectedVietnamEvent?.start, selectedVietnamEvent?.end, lang)}</span>
-                  </span>
-                  {selectedVietnamEvent?.divisions?.length > 0 && (
-                    <>
-                      <span>•</span>
-                      <span className="inline-flex items-center gap-1 font-bold text-cyan-700 dark:text-cyan-300">
-                        <Layers className="w-3.5 h-3.5 shrink-0" />
-                        <span>{selectedVietnamEvent.divisions.map(d => d.name).join(', ')}</span>
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Banner Right Actions */}
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+          {windowOptions.map((opt) => {
+            const isActive = !searchMode && activeWindow === opt.id;
+            return (
               <button
+                key={opt.id}
                 type="button"
-                onClick={() => onSelectEvent && onSelectEvent(selectedVietnamEvent || activeVietnamEvents[0])}
-                className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-500 via-rose-600 to-red-600 hover:from-rose-600 hover:to-red-700 text-white font-black text-xs sm:text-sm shadow-md shadow-rose-500/25 hover:scale-[1.02] active:scale-[0.98] transition-all"
+                aria-pressed={isActive}
+                onClick={() => handleWindowChange(opt.id)}
+                className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors border ${
+                  isActive
+                    ? 'bg-terra-soft text-terra-text border-terra-border'
+                    : 'bg-warm-subtle/60 text-warm-muted hover:text-warm-ink hover:bg-warm-subtle border-transparent'
+                }`}
               >
-                <span>{t.openLiveHub}</span>
-                <ChevronRight className="w-4 h-4" />
+                {opt.id === 'live' && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${isActive ? 'bg-status-live' : 'bg-warm-muted/50'}`}
+                    aria-hidden="true"
+                  />
+                )}
+                {opt.id === 'favorites' && (
+                  <Star
+                    className={`w-3.5 h-3.5 ${isActive ? 'fill-current' : ''}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{opt.label}</span>
+                {opt.id === 'favorites' && opt.count > 0 && (
+                  <span className="font-mono text-xs tabular-nums opacity-80">
+                    {opt.count}
+                  </span>
+                )}
               </button>
-            </div>
-          </div>
-
-          {/* Multi-Event Selector Tabs (if 2 or more Vietnam tournaments running simultaneously) */}
-          {activeVietnamEvents.length > 1 && (
-            <div className="mt-3.5 pt-3 border-t border-rose-500/20">
-              <p className="text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-2">
-                {t.multipleVietnamDesc}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {activeVietnamEvents.map((evt) => {
-                  const isSelected = (selectedVietnamEvent?.sku || activeVietnamEvents[0]?.sku) === evt.sku;
-                  const divName = evt.divisions?.[0]?.name || 'Tournament';
-                  return (
-                    <button
-                      key={evt.sku || evt.id}
-                      type="button"
-                      onClick={() => setSelectedVietnamEvent(evt)}
-                      className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                        isSelected
-                          ? 'bg-rose-500 text-white shadow-md shadow-rose-500/30 scale-[1.02]'
-                          : 'bg-white/80 dark:bg-slate-800/90 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      <span className={`w-2 h-2 rounded-full ${isSelected ? 'bg-white' : 'bg-rose-500'}`}></span>
-                      <span className="truncate max-w-[200px]">{evt.name}</span>
-                      <span className="text-[10px] uppercase opacity-75 font-semibold">({divName})</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </section>
-      ) : vietnamEvents.length > 0 && countryFilter !== 'Vietnam' ? (
-        /* Vietnam Spotlight Chip (when no events currently ongoing right this second) */
-        <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-gradient-to-r from-red-500/5 via-amber-500/5 to-cyan-500/5 border border-red-500/20 text-xs">
-          <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
-            <span className="text-base">🇻🇳</span>
-            <span className="font-extrabold text-slate-900 dark:text-white">
-              {t.vietnamSpotlightTitle}:
-            </span>
-            <span className="text-slate-600 dark:text-slate-400 hidden sm:inline">
-              {t.vietnamSpotlightDesc.replace('{count}', vietnamEvents.length)}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setCountryFilter('Vietnam');
-              setTemporalFilter('all');
-            }}
-            className="px-3 py-1 rounded-xl bg-red-100 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-200 dark:hover:bg-red-900/60 font-bold text-xs transition-colors border border-red-200 dark:border-red-800/50 shrink-0"
-          >
-            {t.viewAllVietnam} ({vietnamEvents.length})
-          </button>
+            );
+          })}
         </div>
-      ) : null}
 
-      {/* ==================================================================== */}
-      {/* Search Bar & Country Selector */}
-      {/* ==================================================================== */}
-      <div className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md rounded-2xl border border-slate-200 dark:border-slate-800 p-3 sm:p-4 shadow-sm space-y-3">
-        
-        {/* Top search & country row */}
-        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row items-stretch gap-2.5">
-          
-          {/* Search text input */}
+        {/* Unified Search Form + Alphabetical Country Select */}
+        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row gap-2.5">
           <div className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search
+              className="w-4 h-4 text-warm-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
             <input
               type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              value={searchInput}
+              onChange={(e) => {
+                setSearchInput(e.target.value);
+                if (searchMode && e.target.value.trim() === '') {
+                  setSearchMode(null);
+                  setSearchResults(null);
+                }
+              }}
               placeholder={t.searchPlaceholder}
-              className="w-full pl-10 pr-9 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-500 transition-all font-medium"
+              aria-label={t.searchPlaceholder}
+              className="w-full h-10 pl-9 pr-9 rounded-lg border border-warm-border bg-warm-bg text-sm text-warm-ink placeholder:text-warm-muted focus:outline-none focus:border-terra transition-colors"
             />
-            {searchQuery && (
+            {searchInput && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                aria-label="Clear search query"
+                onClick={handleClearSearch}
+                aria-label={t.clearSearch}
+                className="w-7 h-7 rounded-md text-warm-muted hover:text-warm-ink hover:bg-warm-subtle flex items-center justify-center absolute right-1.5 top-1/2 -translate-y-1/2"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             )}
           </div>
 
-          {/* Country Filter Select */}
-          <div className="relative sm:w-56 shrink-0">
-            <Globe2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <select
-              value={countryFilter}
-              onChange={(e) => setCountryFilter(e.target.value)}
-              className="w-full pl-9 pr-8 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-800 dark:text-slate-200 font-semibold focus:outline-none focus:ring-2 focus:ring-cyan-500 cursor-pointer appearance-none transition-all"
-            >
-              <option value="all">{t.allCountries}</option>
-              {availableCountries.map((c) => (
-                <option key={c} value={c}>
-                  {COUNTRY_FLAGS[c] ? `${COUNTRY_FLAGS[c]} ` : ''}{c}
-                </option>
-              ))}
-            </select>
-            <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-slate-400 text-xs">
-              ▼
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 sm:flex-none sm:w-48">
+              <Globe
+                className="w-4 h-4 text-warm-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <select
+                value={selectedCountry}
+                onChange={(e) => setSelectedCountry(e.target.value)}
+                aria-label={t.allCountries}
+                className="w-full h-10 pl-9 pr-8 rounded-lg border border-warm-border bg-warm-bg text-sm leading-normal text-warm-ink appearance-none focus:outline-none focus:border-terra transition-colors cursor-pointer"
+              >
+                <option value="">{t.allCountries}</option>
+                {countries.map((country) => (
+                  <option key={country} value={country}>
+                    {country}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                className="w-4 h-4 text-warm-muted absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
             </div>
+
+            <button
+              type="submit"
+              disabled={isBusy}
+              className="h-10 px-4 rounded-lg bg-terra hover:bg-terra-hover text-white text-sm font-medium transition-colors disabled:opacity-50 shrink-0"
+            >
+              {t.searchBtn}
+            </button>
           </div>
         </form>
-
-        {/* Temporal Filters & Favorites Pills */}
-        <div className="flex items-center justify-between gap-2 pt-1 overflow-x-auto no-scrollbar">
-          <div className="flex items-center gap-1.5 shrink-0">
-            
-            {/* Filter: All */}
-            <button
-              type="button"
-              onClick={() => setTemporalFilter('all')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                temporalFilter === 'all'
-                  ? 'bg-slate-900 dark:bg-cyan-500 text-white dark:text-slate-950 shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              {t.filterAll}
-            </button>
-
-            {/* Filter: Live Now */}
-            <button
-              type="button"
-              onClick={() => setTemporalFilter('live')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                temporalFilter === 'live'
-                  ? 'bg-rose-500 text-white shadow-sm shadow-rose-500/20'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span className={`w-2 h-2 rounded-full ${counts.live > 0 ? 'bg-rose-500 animate-pulse' : 'bg-slate-400'}`}></span>
-              <span>{t.filterLive}</span>
-              {counts.live > 0 && (
-                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-black ${
-                  temporalFilter === 'live' ? 'bg-rose-700 text-white' : 'bg-rose-100 dark:bg-rose-900 text-rose-700 dark:text-rose-300'
-                }`}>
-                  {counts.live}
-                </span>
-              )}
-            </button>
-
-            {/* Filter: This Week */}
-            <button
-              type="button"
-              onClick={() => setTemporalFilter('this_week')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                temporalFilter === 'this_week'
-                  ? 'bg-slate-900 dark:bg-cyan-500 text-white dark:text-slate-950 shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              {t.filterThisWeek}
-            </button>
-
-            {/* Filter: Upcoming */}
-            <button
-              type="button"
-              onClick={() => setTemporalFilter('upcoming')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                temporalFilter === 'upcoming'
-                  ? 'bg-slate-900 dark:bg-cyan-500 text-white dark:text-slate-950 shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              {t.filterUpcoming}
-            </button>
-
-            {/* Filter: Recent */}
-            <button
-              type="button"
-              onClick={() => setTemporalFilter('recent')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                temporalFilter === 'recent'
-                  ? 'bg-slate-900 dark:bg-cyan-500 text-white dark:text-slate-950 shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              {t.filterRecent}
-            </button>
-
-            {/* Filter: Favorites */}
-            <button
-              type="button"
-              onClick={() => setTemporalFilter('favorites')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                temporalFilter === 'favorites'
-                  ? 'bg-amber-500 text-white shadow-sm shadow-amber-500/20'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Star className={`w-3.5 h-3.5 ${counts.favorites > 0 ? 'fill-amber-400 text-amber-400' : ''}`} />
-              <span>{t.filterFavorites}</span>
-              {counts.favorites > 0 && (
-                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-black ${
-                  temporalFilter === 'favorites' ? 'bg-amber-700 text-white' : 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
-                }`}>
-                  {counts.favorites}
-                </span>
-              )}
-            </button>
-          </div>
-
-          {/* Result Count Info */}
-          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
-            {t.showingCount.replace('{count}', filteredEvents.length)}
-          </div>
-        </div>
       </div>
 
-      {/* ==================================================================== */}
-      {/* World Skills Benchmark Leaders Showcase (LemonVEX-Style Parity)     */}
-      {/* ==================================================================== */}
-      <section 
-        aria-label="World Skills Leaders"
-        className="rounded-2xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-sm p-4 sm:p-5 space-y-3.5 backdrop-blur-md"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-amber-500/10 text-amber-500 flex items-center justify-center border border-amber-500/20">
-              <Trophy className="w-4 h-4" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">
-                  {lang === 'vi' ? 'Dẫn Đầu Kỹ Năng Thế Giới • Top 5' : 'World Skills Leaders • Top 5 Benchmark'}
-                </h4>
-                <span className="px-1.5 py-0.5 rounded text-[10px] font-black uppercase bg-blue-600 text-white">
-                  VIQRC
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                {lang === 'vi' 
-                  ? 'Bảng xếp hạng kỹ năng chuẩn mùa giải Level Up 2026–2027 (Lái tay + Tự hành)' 
-                  : 'Official Level Up 2026–2027 season skills benchmark (Driver + Autonomous)'}
+      {/* Fallback Notice or Active Search Mode Chip */}
+      {(fallbackNote || searchMode) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {fallbackNote && !searchMode && (
+              <p className="text-warm-muted bg-warm-subtle/80 border border-warm-border rounded-lg px-3 py-1.5">
+                {fallbackNote}
               </p>
-            </div>
+            )}
+
+            {searchMode && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-terra-soft border border-terra-border text-terra-text px-3 py-1 font-medium">
+                {searchMode.type === 'team' && (
+                  <>
+                    <Users className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{t.teamChip(searchMode.query)}</span>
+                  </>
+                )}
+                {searchMode.type === 'sku' && (
+                  <span>{t.skuChip(searchMode.query)}</span>
+                )}
+                {searchMode.type === 'global' && (
+                  <span>{t.globalChip(searchMode.query)}</span>
+                )}
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  aria-label={t.clearSearch}
+                  className="ml-0.5 hover:opacity-75"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-center shrink-0">
-            {onOpenSimulator && (
-              <button
-                type="button"
-                onClick={() => onOpenSimulator({})}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-50 dark:bg-cyan-950/50 hover:bg-cyan-100 dark:hover:bg-cyan-900/60 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800/60 text-xs font-bold transition-all hover:scale-105 active:scale-95"
-                title={lang === 'vi' ? 'Giả lập vị trí của bạn trên bảng xếp hạng thế giới' : 'Simulate your ranking on world skills leaderboard'}
-              >
-                <Target className="w-3.5 h-3.5 text-cyan-500" />
-                <span>{lang === 'vi' ? 'Tôi Xếp Thứ Mấy?' : 'Where Would I Place?'}</span>
-              </button>
-            )}
-            {onOpenCompare && (
-              <button
-                type="button"
-                onClick={() => onOpenCompare({})}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-xs font-bold transition-all"
-                title={lang === 'vi' ? 'So sánh các đội' : 'Compare teams'}
-              >
-                <GitCompare className="w-3.5 h-3.5 text-indigo-500" />
-                <span>{lang === 'vi' ? 'So Sánh Đội' : 'Compare'}</span>
-              </button>
-            )}
+          {!isBusy && !error && (
+            <span className="text-warm-muted font-mono tabular-nums">
+              {t.countLabel(displayedEvents.length)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {!fallbackNote && !searchMode && !isBusy && !error && displayedEvents.length > 0 && (
+        <div className="flex justify-end text-xs text-warm-muted font-mono tabular-nums -mt-3">
+          {t.countLabel(displayedEvents.length)}
+        </div>
+      )}
+
+      {/* Error State */}
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-status-danger/40 bg-warm-surface p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 text-sm text-status-danger">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{error}</span>
           </div>
-        </div>
-
-        {/* 5 Leaders Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-1">
-          {WORLD_SKILLS_LEADERS.map((leader) => (
-            <div
-              key={leader.team}
-              onClick={() => onSelectTeam && onSelectTeam(leader.team)}
-              className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-800 hover:border-cyan-400 dark:hover:border-cyan-500/60 hover:bg-white dark:hover:bg-slate-800 transition-all cursor-pointer group flex flex-col justify-between space-y-2 shadow-xs"
-              title={`View ${leader.team} (${leader.name}) profile & scouting notes`}
-            >
-              <div className="flex items-center justify-between gap-1.5">
-                <span className={`w-5 h-5 rounded-md text-[11px] font-black flex items-center justify-center shrink-0 ${
-                  leader.rank === 1
-                    ? 'bg-amber-400 text-slate-950 font-mono shadow-xs'
-                    : leader.rank === 2
-                    ? 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono'
-                    : leader.rank === 3
-                    ? 'bg-amber-700/20 text-amber-800 dark:text-amber-300 font-mono'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 font-mono'
-                }`}>
-                  #{leader.rank}
-                </span>
-                <span className="font-mono font-black text-sm text-slate-900 dark:text-white">
-                  {leader.total} <span className="text-[10px] font-normal text-slate-400">pts</span>
-                </span>
-              </div>
-
-              <div className="min-w-0">
-                <div className="font-black text-xs text-slate-900 dark:text-white group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors flex items-center gap-1">
-                  <span>{leader.team}</span>
-                  <span className="text-[11px]">{leader.flag}</span>
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {leader.name}
-                </div>
-              </div>
-
-              {/* Driver vs Prog Split Mini Visualizer */}
-              <div className="space-y-1 pt-1 border-t border-slate-200/60 dark:border-slate-700/60 text-[10px] font-mono">
-                <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
-                  <span className="text-blue-600 dark:text-blue-400 font-bold">D: {leader.driver}</span>
-                  <span className="text-amber-600 dark:text-amber-400 font-bold">A: {leader.prog}</span>
-                </div>
-                <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden flex">
-                  <div className="bg-blue-500 h-full" style={{ width: `${Math.round((leader.driver / leader.total) * 100)}%` }} />
-                  <div className="bg-amber-500 h-full" style={{ width: `${Math.round((leader.prog / leader.total) * 100)}%` }} />
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* ==================================================================== */}
-      {/* Loading Skeletons */}
-      {/* ==================================================================== */}
-      {isLoading ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
-          {[1, 2, 3, 4, 5, 6].map((idx) => (
-            <div 
-              key={idx} 
-              className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 animate-pulse shadow-sm"
-            >
-              <div className="flex items-center justify-between">
-                <div className="w-20 h-5 bg-slate-200 dark:bg-slate-800 rounded-md"></div>
-                <div className="w-8 h-8 bg-slate-200 dark:bg-slate-800 rounded-lg"></div>
-              </div>
-              <div className="space-y-2">
-                <div className="w-full h-4 bg-slate-200 dark:bg-slate-800 rounded"></div>
-                <div className="w-3/4 h-4 bg-slate-200 dark:bg-slate-800 rounded"></div>
-              </div>
-              <div className="space-y-1.5 pt-2">
-                <div className="w-1/2 h-3.5 bg-slate-200 dark:bg-slate-800 rounded"></div>
-                <div className="w-2/3 h-3.5 bg-slate-200 dark:bg-slate-800 rounded"></div>
-              </div>
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex gap-2">
-                <div className="w-16 h-4 bg-slate-200 dark:bg-slate-800 rounded"></div>
-                <div className="w-16 h-4 bg-slate-200 dark:bg-slate-800 rounded"></div>
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : error ? (
-        /* Error Message Banner */
-        <div className="rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 p-6 text-center space-y-3">
-          <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
-          <h3 className="font-black text-rose-900 dark:text-rose-200 text-base">
-            {t.errorLoading}
-          </h3>
-          <p className="text-xs text-rose-700 dark:text-rose-300 max-w-md mx-auto">
-            {error}
-          </p>
           <button
             type="button"
-            onClick={loadData}
-            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black shadow-sm transition-all"
+            onClick={handleRefresh}
+            className="self-start sm:self-auto px-3 py-1.5 rounded-lg border border-warm-border bg-warm-subtle hover:bg-warm-bg text-xs font-medium text-warm-ink transition-colors"
           >
             {t.retry}
           </button>
         </div>
-      ) : filteredEvents.length === 0 ? (
-        /* Empty State */
-        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 sm:p-12 text-center space-y-3 shadow-sm">
-          {temporalFilter === 'favorites' ? (
-            <>
-              <div className="w-12 h-12 rounded-2xl bg-amber-100 dark:bg-amber-950/50 text-amber-500 flex items-center justify-center mx-auto">
-                <Star className="w-6 h-6 fill-amber-400" />
-              </div>
-              <h3 className="font-black text-slate-900 dark:text-white text-base sm:text-lg">
-                {t.noFavoritesTitle}
-              </h3>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                {t.noFavoritesDesc}
-              </p>
-              <button
-                type="button"
-                onClick={() => setTemporalFilter('all')}
-                className="mt-2 px-4 py-2 rounded-xl bg-slate-900 dark:bg-cyan-500 text-white dark:text-slate-950 font-bold text-xs shadow-sm transition-all"
-              >
-                {t.browseAllEvents}
-              </button>
-            </>
-          ) : (
-            <>
-              <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
-                <Search className="w-6 h-6" />
-              </div>
-              <h3 className="font-black text-slate-900 dark:text-white text-base sm:text-lg">
-                {t.noEventsFound}
-              </h3>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                {t.noEventsDesc}
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setCountryFilter('all');
-                  setTemporalFilter('all');
-                }}
-                className="mt-2 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white font-bold text-xs shadow-sm transition-all"
-              >
-                {t.clearFilters}
-              </button>
-            </>
+      )}
+
+      {/* Loading Skeletons */}
+      {isBusy && (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4" aria-busy="true">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <EventCardSkeleton key={idx} />
+          ))}
+        </div>
+      )}
+
+      {/* Empty State */}
+      {!isBusy && !error && displayedEvents.length === 0 && (
+        <div className="rounded-xl border border-warm-border bg-warm-surface px-6 py-12 text-center space-y-2">
+          <p className="text-sm font-medium text-warm-ink">
+            {searchMode?.type === 'team'
+              ? t.noTeamEvents(searchMode.query)
+              : searchMode?.type === 'sku'
+              ? t.noSkuEvents(searchMode.query)
+              : activeWindow === 'favorites' && !searchMode
+              ? t.noFavorites
+              : searchInput.trim() || selectedCountry
+              ? t.noMatchesFilter
+              : t.noEventsWindow}
+          </p>
+          {(searchMode || searchInput.trim() || selectedCountry) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCountry('');
+                handleClearSearch();
+              }}
+              className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-warm-border bg-warm-subtle hover:bg-warm-bg text-xs font-medium text-warm-ink transition-colors"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{t.clearSearch}</span>
+            </button>
           )}
         </div>
-      ) : (
-        /* ================================================================== */
-        /* Event Cards Grid */
-        /* ================================================================== */
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
-          {filteredEvents.map((event) => {
+      )}
+
+      {/* Event Card Grid */}
+      {!isBusy && !error && displayedEvents.length > 0 && (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {displayedEvents.map((event) => {
             const status = getEventStatus(event);
-            const isFav = favorites.events.includes(event.sku) || favorites.events.includes(String(event.id));
-            const isDownloading = downloadingSku === (event.sku || event.id);
-            const isCopied = copiedSku === event.sku;
-            const flag = COUNTRY_FLAGS[event.location?.country] || '';
+            const fav = isEventFavorited(event);
+            const locText = formatLocationShort(event);
+            const dateText = formatDateRange(event.start, event.end, lang);
+            const divisions = Array.isArray(event.divisions) ? event.divisions : [];
+            const divLabel =
+              divisions.length === 1
+                ? divisions[0]?.name || `1 ${t.division}`
+                : divisions.length > 1
+                ? `${divisions.length} ${t.divisions}`
+                : '';
 
             return (
-              <article
-                key={event.sku || event.id}
-                onClick={() => onSelectEvent && onSelectEvent(event)}
-                className="group relative rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-cyan-500/50 dark:hover:border-cyan-500/50 hover:shadow-md transition-all duration-200 p-4 sm:p-5 flex flex-col justify-between cursor-pointer focus-within:ring-2 focus-within:ring-cyan-500"
+              <div
+                key={event.id ?? event.sku}
+                role="button"
+                tabIndex={0}
+                onClick={() => onSelectEvent?.(event)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectEvent?.(event);
+                  }
+                }}
+                className="group rounded-xl border border-warm-border bg-warm-surface hover:border-terra-border p-4 flex flex-col gap-3 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-terra"
               >
-                {/* Card Top: Badges & Actions */}
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    
-                    {/* Status Pill */}
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {status.isLive ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
-                          <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
-                          <span>{t[status.labelKey]}</span>
-                        </span>
-                      ) : status.type === 'today' ? (
-                        <span className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
-                          {t[status.labelKey]}
-                        </span>
-                      ) : status.type === 'upcoming' ? (
-                        <span className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20">
-                          {t[status.labelKey]}
-                        </span>
-                      ) : (
-                        <span className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider bg-slate-500/10 text-slate-600 dark:text-slate-400 border border-slate-500/20">
-                          {t[status.labelKey]}
-                        </span>
-                      )}
+                {/* Status + Favorite Row */}
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border ${
+                      status === 'live'
+                        ? 'bg-status-live/10 text-status-live border-status-live/25'
+                        : status === 'completed'
+                        ? 'bg-warm-subtle text-warm-muted border-warm-border'
+                        : 'bg-terra-soft text-terra-text border-terra-border'
+                    }`}
+                  >
+                    {status === 'live' && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-status-live"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>
+                      {status === 'live'
+                        ? t.live
+                        : status === 'completed'
+                        ? t.completed
+                        : t.upcomingBadge}
+                    </span>
+                  </span>
 
-                      {/* Vietnam Flag Badge */}
-                      {event.location?.country === 'Vietnam' && (
-                        <span className="px-1.5 py-0.5 rounded text-[11px] bg-red-100 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-bold border border-red-200 dark:border-red-900/40">
-                          🇻🇳 VN
-                        </span>
-                      )}
+                  <button
+                    type="button"
+                    onClick={(e) => handleToggleFavorite(e, event)}
+                    aria-label={fav ? t.favoriteRemove : t.favoriteAdd}
+                    aria-pressed={fav}
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                      fav
+                        ? 'text-terra-text bg-terra-soft'
+                        : 'text-warm-muted hover:text-warm-ink hover:bg-warm-subtle'
+                    }`}
+                  >
+                    <Star
+                      className={`w-4 h-4 ${fav ? 'fill-current' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                {/* Title */}
+                <h2 className="font-serif text-base sm:text-lg font-semibold leading-snug text-warm-ink group-hover:text-terra-text transition-colors line-clamp-2">
+                  {event.name}
+                </h2>
+
+                {/* Date & Location */}
+                <div className="space-y-1.5 text-xs text-warm-muted">
+                  {dateText && (
+                    <div className="flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>{dateText}</span>
                     </div>
-
-                    {/* Card Actions (Favorite & Export Calendar) */}
-                    <div className="flex items-center gap-1">
-                      
-                      {/* .ics Export Button */}
-                      <button
-                        type="button"
-                        onClick={(e) => handleExportIcs(event, e)}
-                        className="p-2 rounded-xl text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                        title={t.exportCalendar}
-                        aria-label={t.exportCalendar}
-                      >
-                        {isDownloading ? (
-                          <Check className="w-4 h-4 text-emerald-500" />
-                        ) : (
-                          <Download className="w-4 h-4" />
-                        )}
-                      </button>
-
-                      {/* Favorite Star Button */}
-                      <button
-                        type="button"
-                        onClick={(e) => handleToggleFavorite(event, e)}
-                        className={`p-2 rounded-xl transition-colors ${
-                          isFav
-                            ? 'text-amber-500 hover:text-amber-600'
-                            : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                        title={isFav ? 'Remove Favorite' : 'Add to Favorites'}
-                        aria-label={isFav ? 'Remove Favorite' : 'Add to Favorites'}
-                      >
-                        <Star className={`w-4 h-4 ${isFav ? 'fill-amber-400 text-amber-400' : ''}`} />
-                      </button>
+                  )}
+                  {locText && (
+                    <div className="flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{locText}</span>
                     </div>
-                  </div>
+                  )}
+                </div>
 
-                  {/* Event Title */}
-                  <h3 className="font-black text-sm sm:text-base text-slate-900 dark:text-white line-clamp-2 leading-snug group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors">
-                    {event.name}
-                  </h3>
-
-                  {/* SKU & Copy Action */}
-                  <div className="flex items-center gap-2">
+                {/* Footer: SKU Chip + Divisions */}
+                <div className="pt-2.5 mt-auto border-t border-warm-border flex items-center justify-between gap-2 text-xs">
+                  {event.sku ? (
                     <button
                       type="button"
-                      onClick={(e) => handleCopySku(event.sku, e)}
-                      className="inline-flex items-center gap-1 font-mono text-[11px] px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-400 border border-slate-200 dark:border-slate-700/60 transition-colors"
-                      title={t.copySku}
+                      onClick={(e) => handleCopySku(e, event.sku)}
+                      title={copiedSku === event.sku ? t.copied : t.copySku}
+                      className="inline-flex items-center gap-1 font-mono text-[11px] px-2 py-0.5 rounded bg-warm-subtle hover:bg-terra-soft text-warm-muted hover:text-terra-text border border-warm-border transition-colors"
                     >
                       <span>{event.sku}</span>
-                      {isCopied ? (
-                        <Check className="w-3 h-3 text-emerald-500" />
+                      {copiedSku === event.sku ? (
+                        <Check className="w-3 h-3 text-status-live" aria-hidden="true" />
                       ) : (
-                        <Copy className="w-3 h-3 opacity-60" />
+                        <Copy className="w-3 h-3 opacity-70" aria-hidden="true" />
                       )}
                     </button>
-                  </div>
+                  ) : (
+                    <span />
+                  )}
 
-                  {/* Dates & Location Metadata */}
-                  <div className="space-y-1.5 pt-1 text-xs text-slate-600 dark:text-slate-300">
-                    {/* Dates */}
-                    <div className="flex items-center gap-2">
-                      <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="font-medium">
-                        {formatEventDates(event.start, event.end, lang)}
-                      </span>
-                    </div>
-
-                    {/* Location */}
-                    <div className="flex items-center gap-2">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">
-                        {flag && <span className="mr-1">{flag}</span>}
-                        {formatEventLocation(event.location)}
-                      </span>
-                    </div>
-                  </div>
+                  {divLabel && (
+                    <span className="inline-flex items-center gap-1 text-warm-muted truncate">
+                      <Layers className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{divLabel}</span>
+                    </span>
+                  )}
                 </div>
-
-                {/* Card Bottom: Divisions & Open CTA */}
-                <div className="pt-4 mt-4 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2">
-                  
-                  {/* Division Pills */}
-                  <div className="flex flex-wrap gap-1 max-w-[70%]">
-                    {(event.divisions || []).slice(0, 2).map((div) => (
-                      <span 
-                        key={div.id || div.name}
-                        className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-cyan-50 dark:bg-cyan-950/40 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800/40 truncate max-w-[130px]"
-                        title={div.name}
-                      >
-                        {div.name === 'Default' ? 'Level Up' : div.name}
-                      </span>
-                    ))}
-                    {(event.divisions?.length || 0) > 2 && (
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold text-slate-400">
-                        +{event.divisions.length - 2}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* CTA Arrow */}
-                  <div className="flex items-center gap-1 text-xs font-black text-cyan-600 dark:text-cyan-400 group-hover:translate-x-1 transition-transform shrink-0">
-                    <span className="hidden sm:inline">{lang === 'vi' ? 'Xem giải' : 'View'}</span>
-                    <ChevronRight className="w-4 h-4" />
-                  </div>
-                </div>
-              </article>
+              </div>
             );
           })}
         </div>
