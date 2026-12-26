@@ -13,13 +13,17 @@
  * - Controlled sequential pagination (batches of 2 pages)
  */
 
+import { normalizeWorldSkillsList } from './worldSkills.js';
+
 export const ROBOTEVENTS_BASE_URL = '/api/robotevents';
+export const WORLD_SKILLS_BASE_URL = '/api/world-skills';
 export const DEFAULT_PROGRAM_ID = 41; // VIQRC
 export const DEFAULT_SEASON_ID = 203;  // Level Up (2026-2027)
 
 export const LIST_CACHE_TTL = 5 * 60 * 1000;
 export const LIVE_CACHE_TTL = 30 * 1000;
 const INDEX_CACHE_TTL = 10 * 60 * 1000;
+export const WORLD_SKILLS_CACHE_TTL = 10 * 60 * 1000;
 
 /**
  * Custom error class wrapping API and network failures
@@ -671,7 +675,33 @@ export async function getTeamMatches(teamId, params = {}, options = {}) {
   const opts = typeof options === 'number'
     ? { ttlMs: options }
     : { ttlMs: LIVE_CACHE_TTL, ...options };
-  return fetchWithCache(`/teams/${teamId}/matches`, params, opts);
+  return fetchWithCache(`/teams/${teamId}/matches`, { per_page: 250, ...params }, opts);
+}
+
+/**
+ * Fetch event rankings for a team in a season (defaults to Level Up Season 203).
+ */
+export async function getTeamRankings(teamId, seasonId = DEFAULT_SEASON_ID, options = {}) {
+  if (!teamId) throw new ApiError('Team ID is required', 400, null, '/teams');
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
+  const params = { per_page: 100 };
+  if (seasonId) params.season = [seasonId];
+  return fetchWithCache(`/teams/${teamId}/rankings`, params, opts);
+}
+
+/**
+ * Fetch awards won by a team in a season (defaults to Level Up Season 203).
+ */
+export async function getTeamAwards(teamId, seasonId = DEFAULT_SEASON_ID, options = {}) {
+  if (!teamId) throw new ApiError('Team ID is required', 400, null, '/teams');
+  const opts = typeof options === 'number'
+    ? { ttlMs: options }
+    : { ttlMs: LIST_CACHE_TTL, ...options };
+  const params = { per_page: 100 };
+  if (seasonId) params.season = [seasonId];
+  return fetchWithCache(`/teams/${teamId}/awards`, params, opts);
 }
 
 /**
@@ -685,4 +715,73 @@ export async function getTeamSkills(teamId, seasonId = DEFAULT_SEASON_ID, option
   const params = { per_page: 100 };
   if (seasonId) params.season = [seasonId];
   return fetchWithCache(`/teams/${teamId}/skills`, params, opts);
+}
+
+// =========================================================================
+// Official Public World Skills Standings (events.vex.com via /api/world-skills)
+// =========================================================================
+
+/**
+ * Fetch real live official VIQRC World Skills standings for Middle School ('ms')
+ * or Elementary ('es'), cached 10 min in memory + 5 min on Vercel Edge CDN.
+ *
+ * @param {'ms'|'es'} [grade='ms']
+ * @param {number} [seasonId=DEFAULT_SEASON_ID]
+ * @param {Object} [options={}]
+ * @returns {Promise<{ data: Array<Object>, grade: 'ms'|'es', seasonId: number, updatedAt: string }>}
+ */
+export async function getWorldSkills(grade = 'ms', seasonId = DEFAULT_SEASON_ID, options = {}) {
+  const normGrade = String(grade || 'ms').toLowerCase().startsWith('e') ? 'es' : 'ms';
+  const normSeason = Number(seasonId) || DEFAULT_SEASON_ID;
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const ttlMs = options?.ttlMs ?? WORLD_SKILLS_CACHE_TTL;
+  const cacheKey = `${WORLD_SKILLS_BASE_URL}?season=${normSeason}&grade=${normGrade}`;
+
+  if (!forceRefresh && ttlMs > 0) {
+    const cached = apiCache.get(cacheKey);
+    if (cached) {
+      if (Date.now() - cached.timestamp < cached.ttl) {
+        return cached.data;
+      }
+      apiCache.delete(cacheKey);
+    }
+  }
+
+  if (inflightRequests.has(cacheKey)) {
+    return inflightRequests.get(cacheKey);
+  }
+
+  const requestPromise = (async () => {
+    try {
+      const raw = await executeWithRetry(cacheKey, WORLD_SKILLS_BASE_URL, {
+        timeoutMs: options?.timeoutMs ?? 12000,
+        retries: options?.retries ?? 2,
+        retryDelay: options?.retryDelay ?? 800,
+        signal: options?.signal ?? null
+      });
+
+      const normalized = normalizeWorldSkillsList(raw);
+      const envelope = {
+        data: normalized,
+        grade: normGrade,
+        seasonId: normSeason,
+        updatedAt: raw?.updatedAt || new Date().toISOString()
+      };
+
+      if (ttlMs > 0) {
+        apiCache.set(cacheKey, {
+          data: envelope,
+          timestamp: Date.now(),
+          ttl: ttlMs
+        });
+      }
+
+      return envelope;
+    } finally {
+      inflightRequests.delete(cacheKey);
+    }
+  })();
+
+  inflightRequests.set(cacheKey, requestPromise);
+  return requestPromise;
 }

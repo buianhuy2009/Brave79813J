@@ -1,6 +1,14 @@
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
+function resolveGradeLevel(rawGrade) {
+  const g = String(rawGrade || 'ms').trim().toLowerCase();
+  if (g === 'es' || g === 'elementary' || g === 'elementary school') {
+    return 'Elementary';
+  }
+  return 'Middle School';
+}
+
 export default defineConfig(({ mode }) => {
   // Load server-side ROBOTEVENTS_API_KEY strictly for the Vite dev/preview proxy.
   // Never expose this key to client bundles via `define` or `VITE_` prefixes.
@@ -56,6 +64,32 @@ export default defineConfig(({ mode }) => {
     }
   };
 
+  const worldSkillsProxyConfig = {
+    target: 'https://events.vex.com',
+    changeOrigin: true,
+    secure: true,
+    rewrite: (path) => {
+      const url = new URL(`http://localhost${path}`);
+      const rawSeason = String(url.searchParams.get('season') || '203').trim();
+      const season = /^\d{1,5}$/.test(rawSeason) ? rawSeason : '203';
+      const gradeLevel = resolveGradeLevel(url.searchParams.get('grade'));
+      return `/api/seasons/${season}/skills?post_season=0&grade_level=${encodeURIComponent(gradeLevel)}`;
+    },
+    configure: (proxy) => {
+      proxy.on('proxyReq', (proxyReq) => {
+        proxyReq.setHeader('Accept', 'application/json');
+        proxyReq.setHeader('User-Agent', 'LevelUp-VexIQ-Calculator/1.0-dev');
+      });
+      proxy.on('error', (err, _req, res) => {
+        console.error('[World Skills Dev Proxy Error]:', err.message);
+        if (res && !res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'World Skills Proxy Error', message: err.message }));
+        }
+      });
+    }
+  };
+
   return {
     plugins: [react()],
     test: {
@@ -67,13 +101,15 @@ export default defineConfig(({ mode }) => {
       port: 3000,
       open: true,
       proxy: {
-        '/api/robotevents': proxyConfig
+        '/api/robotevents': proxyConfig,
+        '/api/world-skills': worldSkillsProxyConfig
       }
     },
     preview: {
       port: 3000,
       proxy: {
-        '/api/robotevents': proxyConfig
+        '/api/robotevents': proxyConfig,
+        '/api/world-skills': worldSkillsProxyConfig
       }
     }
   };

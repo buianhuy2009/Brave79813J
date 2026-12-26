@@ -5,8 +5,6 @@ import {
   Star,
   Calendar,
   MapPin,
-  Download,
-  GitCompareArrows,
   Bell,
   Volume2,
   VolumeX,
@@ -14,7 +12,9 @@ import {
   AlertCircle,
   Copy,
   Check,
-  Play
+  Play,
+  ExternalLink,
+  Scale
 } from 'lucide-react';
 import {
   resolveEventByIdOrSku,
@@ -25,7 +25,12 @@ import {
   getEventAwards,
   getEventTeams
 } from '../../utils/eventsApi';
-import { extractCooperativeMatch } from '../../utils/viqrc';
+import {
+  computeFinalistRankings,
+  computeTeamQualStats,
+  extractCooperativeMatch,
+  normalizeEventSkills
+} from '../../utils/viqrc';
 import { calculateOPR, calculateMeanScore } from '../../utils/opr';
 import {
   evaluateQueueAlert,
@@ -43,6 +48,7 @@ import {
   subscribeToStorage
 } from '../../utils/eventsStorage';
 import { exportEventCalendar } from '../../utils/icsExport';
+import OverviewTab from './OverviewTab';
 import MatchesTab from './MatchesTab';
 import RankingsTab from './RankingsTab';
 import SkillsTab from './SkillsTab';
@@ -53,6 +59,7 @@ import TeamCompareModal from './TeamCompareModal';
 
 const AUTO_REFRESH_INTERVAL_MS = 60 * 1000;
 const INACTIVITY_PAUSE_MS = 15 * 60 * 1000;
+const MAX_COMPARE_TEAMS = 3;
 
 const COPY = {
   en: {
@@ -64,14 +71,16 @@ const COPY = {
     liveAutoRefresh: 'Live · 60s',
     pausedInactivity: 'Auto-refresh paused after 15 minutes of inactivity.',
     resume: 'Resume',
-    compare: 'Compare Teams',
-    downloadIcs: 'Export .ics',
+    compare: 'Compare',
+    compareTeams: 'Compare Teams',
+    downloadIcs: 'Add to calendar',
+    openRobotEvents: 'RobotEvents',
+    favorite: 'Favorite',
+    favorited: 'Favorited',
     favoriteAdd: 'Add to favorites',
     favoriteRemove: 'Remove from favorites',
-    kpiTeams: 'Registered Teams',
-    kpiQuals: 'Quals Played',
-    kpiAvg: 'Avg Alliance Score',
-    kpiHigh: 'High Score',
+    queueAlert: 'Queue Alert',
+    tabOverview: 'Overview',
     tabMatches: 'Matches',
     tabRankings: 'Rankings',
     tabSkills: 'Skills',
@@ -85,7 +94,8 @@ const COPY = {
     mute: 'Mute chime',
     unmute: 'Unmute chime',
     dismiss: 'Dismiss alert',
-    updatedAt: (str) => `Updated ${str}`
+    updatedAt: (str) => `Updated ${str}`,
+    clearCompare: 'Clear'
   },
   vi: {
     back: 'Tất cả giải',
@@ -96,18 +106,20 @@ const COPY = {
     liveAutoRefresh: 'Trực tiếp · 60s',
     pausedInactivity: 'Tự động làm mới đã tạm dừng sau 15 phút không thao tác.',
     resume: 'Tiếp tục',
-    compare: 'So sánh đội',
-    downloadIcs: 'Xuất .ics',
+    compare: 'So sánh',
+    compareTeams: 'So sánh đội',
+    downloadIcs: 'Thêm vào lịch',
+    openRobotEvents: 'RobotEvents',
+    favorite: 'Lưu giải',
+    favorited: 'Đã lưu',
     favoriteAdd: 'Thêm yêu thích',
     favoriteRemove: 'Bỏ yêu thích',
-    kpiTeams: 'Đội đăng ký',
-    kpiQuals: 'Trận đã chấm',
-    kpiAvg: 'Điểm TB liên minh',
-    kpiHigh: 'Điểm cao nhất',
-    tabMatches: 'Lịch đấu',
-    tabRankings: 'Bảng xếp hạng',
-    tabSkills: 'Kỹ năng',
-    tabTeams: 'Danh sách đội',
+    queueAlert: 'Báo lên sân',
+    tabOverview: 'Tổng quan',
+    tabMatches: 'Trận đấu',
+    tabRankings: 'Xếp hạng',
+    tabSkills: 'Skills',
+    tabTeams: 'Đội thi',
     tabAwards: 'Giải thưởng',
     loadingEvent: 'Đang tải giải đấu...',
     notFound: 'Không tìm thấy giải đấu này.',
@@ -117,7 +129,8 @@ const COPY = {
     mute: 'Tắt âm',
     unmute: 'Bật âm',
     dismiss: 'Ẩn thông báo',
-    updatedAt: (str) => `Cập nhật ${str}`
+    updatedAt: (str) => `Cập nhật ${str}`,
+    clearCompare: 'Xóa'
   }
 };
 
@@ -132,6 +145,16 @@ function getEventStatus(event, nowMs = Date.now()) {
     if (nowMs > endMs + bufferMs) return 'completed';
   }
   return 'upcoming';
+}
+
+function getEventTierLabel(event) {
+  const level = String(event?.level || '').trim();
+  if (!level || /^other$/i.test(level)) return '';
+  if (/world/i.test(level)) return 'World';
+  if (/signature/i.test(level)) return 'Signature';
+  if (/national/i.test(level)) return 'National';
+  if (/regional|state/i.test(level)) return 'Regional';
+  return '';
 }
 
 function formatDateRange(start, end, lang) {
@@ -169,7 +192,16 @@ function isMatchesInitialEvent(initialEvent, eventId) {
   return false;
 }
 
-export default function EventHub({ eventId, initialEvent = null, onBack, lang = 'en' }) {
+export default function EventHub({
+  eventId,
+  initialEvent = null,
+  onBack,
+  onOpenFullTeamProfile = null,
+  sharedCompareTeams = null,
+  onSharedToggleCompare = null,
+  onOpenSeasonCompare = null,
+  lang = 'en'
+}) {
   const t = COPY[lang] || COPY.en;
 
   const [event, setEvent] = useState(() =>
@@ -189,7 +221,7 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
   const [teams, setTeams] = useState([]);
   const [awards, setAwards] = useState([]);
 
-  const [activeTab, setActiveTab] = useState('matches');
+  const [activeTab, setActiveTab] = useState('overview');
   const [loadingEvent, setLoadingEvent] = useState(
     !isMatchesInitialEvent(initialEvent, eventId)
   );
@@ -206,14 +238,19 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
   const [copiedSku, setCopiedSku] = useState(false);
 
   const [selectedTeam, setSelectedTeam] = useState(null);
+  const [localCompareTeams, setLocalCompareTeams] = useState([]);
   const [isCompareOpen, setIsCompareOpen] = useState(false);
-  const [compareInitialTeams, setCompareInitialTeams] = useState([]);
+  const [queuePanelRequested, setQueuePanelRequested] = useState(false);
+
+  const isSharedCompare = Array.isArray(sharedCompareTeams) && typeof onSharedToggleCompare === 'function';
+  const compareTeams = isSharedCompare ? sharedCompareTeams : localCompareTeams;
 
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
   const divReqSeqRef = useRef(0);
   const lastActivityRef = useRef(Date.now());
   const lastAlertedMatchIdRef = useRef(null);
+  const tabRefs = useRef(new Map());
   const initialEventRef = useRef(initialEvent);
   initialEventRef.current = initialEvent;
   const tRef = useRef(t);
@@ -226,7 +263,18 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     };
   }, []);
 
-  // Subscribe to storage updates (favorites, queue alert config)
+  // Auto-scroll active tab pill into view on narrow screens
+  useEffect(() => {
+    const el = tabRefs.current.get(activeTab);
+    if (el && typeof el.scrollIntoView === 'function') {
+      try {
+        el.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
+      } catch {
+        // Ignore in happy-dom / older browsers
+      }
+    }
+  }, [activeTab]);
+
   useEffect(() => {
     return subscribeToStorage((detail) => {
       if (!detail?.key || detail.key === 'vexiq_live_favorites') {
@@ -238,7 +286,6 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     });
   }, []);
 
-  // Fetch event metadata + divisions + event-wide datasets
   const fetchEventData = useCallback(async (numericId, divisionId, { forceRefresh = false } = {}) => {
     if (!numericId) return;
     const seq = ++reqSeqRef.current;
@@ -290,7 +337,6 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     setLoadingData(false);
   }, []);
 
-  // Fetch only division-specific matches & rankings when switching divisions
   const fetchDivisionOnly = useCallback(async (numericId, divisionId, { forceRefresh = false } = {}) => {
     if (!numericId || divisionId == null) return;
     const seq = ++divReqSeqRef.current;
@@ -324,7 +370,6 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     setLoadingData(false);
   }, []);
 
-  // Initial event resolution & load
   useEffect(() => {
     let cancelled = false;
 
@@ -332,7 +377,9 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
       setError(null);
       setPartialWarning('');
       setSelectedTeam(null);
+      setLocalCompareTeams([]);
       setIsCompareOpen(false);
+      setActiveTab('overview');
       setDismissedMatchId(null);
       lastAlertedMatchIdRef.current = null;
 
@@ -398,7 +445,6 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
   const status = useMemo(() => getEventStatus(event), [event]);
   const isEventLive = status === 'live';
 
-  // Track user activity to pause live auto-polling after 15 min of inactivity
   useEffect(() => {
     if (!isEventLive || typeof window === 'undefined') return;
     const onActivity = () => {
@@ -411,7 +457,6 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     };
   }, [isEventLive]);
 
-  // Smart Rate-Limit-Friendly Auto-Refresh: 60s ONLY on Live/Ongoing events
   useEffect(() => {
     if (!isEventLive || !event?.id || isInactivePaused) return;
     const timer = setInterval(() => {
@@ -426,18 +471,25 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     return () => clearInterval(timer);
   }, [isEventLive, event?.id, selectedDivisionId, isInactivePaused, fetchEventData]);
 
-  // Derived Cooperative OPR & 4 KPI Stats
+  // Derived analytics
   const oprMap = useMemo(() => calculateOPR(teams, matches), [teams, matches]);
+  const teamQualStats = useMemo(() => computeTeamQualStats(matches), [matches]);
+  const finalists = useMemo(() => computeFinalistRankings(matches, teams), [matches, teams]);
+  const normalizedSkills = useMemo(() => normalizeEventSkills(skills, teams), [skills, teams]);
 
   const kpis = useMemo(() => {
     let scoredNonPractice = 0;
+    let totalNonPractice = 0;
     let highScore = 0;
     for (const match of matches) {
       const parsed = extractCooperativeMatch(match);
-      if (parsed.isScored && parsed.roundType !== 'practice') {
-        scoredNonPractice += 1;
-        if (parsed.score > highScore) {
-          highScore = parsed.score;
+      if (parsed.roundType !== 'practice') {
+        totalNonPractice += 1;
+        if (parsed.isScored) {
+          scoredNonPractice += 1;
+          if (parsed.score > highScore) {
+            highScore = parsed.score;
+          }
         }
       }
     }
@@ -445,12 +497,12 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     return {
       teamsCount: teams.length,
       qualsPlayed: scoredNonPractice,
+      totalNonPractice,
       avgScore: avgScore != null ? avgScore.toFixed(1) : '—',
       highScore: scoredNonPractice > 0 ? highScore : '—'
     };
   }, [teams, matches]);
 
-  // Evaluate Queue Alert directly against live division matches
   const alertResult = useMemo(
     () => evaluateQueueAlert(matches, queueConfig),
     [matches, queueConfig]
@@ -471,6 +523,9 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     [divisions, selectedDivisionId]
   );
 
+  const isDivisionScopedTab = activeTab === 'matches' || activeTab === 'rankings';
+  const showDivisionNav = divisions.length > 1 && isDivisionScopedTab;
+
   const isEventFavorited = useMemo(() => {
     if (!event) return false;
     const idStr = event.id != null ? String(event.id) : '';
@@ -488,14 +543,31 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     setFavoriteIds(getFavorites().events || []);
   };
 
-  const handleDivisionSelect = (divId) => {
-    if (divId === selectedDivisionId) return;
-    setSelectedDivisionId(divId);
-    lastActivityRef.current = Date.now();
-    if (event?.id) {
-      fetchDivisionOnly(event.id, divId);
-    }
-  };
+  const handleDivisionSelect = useCallback(
+    (divId) => {
+      if (divId === selectedDivisionId) return;
+      setSelectedDivisionId(divId);
+      lastActivityRef.current = Date.now();
+      if (event?.id) {
+        fetchDivisionOnly(event.id, divId);
+      }
+    },
+    [selectedDivisionId, event?.id, fetchDivisionOnly]
+  );
+
+  const handleSelectDivisionAndTab = useCallback(
+    (divId, nextTab) => {
+      setActiveTab(nextTab);
+      if (divId !== selectedDivisionId) {
+        setSelectedDivisionId(divId);
+        lastActivityRef.current = Date.now();
+        if (event?.id) {
+          fetchDivisionOnly(event.id, divId);
+        }
+      }
+    },
+    [selectedDivisionId, event?.id, fetchDivisionOnly]
+  );
 
   const handleManualRefresh = () => {
     lastActivityRef.current = Date.now();
@@ -532,6 +604,7 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     });
     setQueueConfig(merged);
     unlockAudioContext().catch(() => {});
+    setQueuePanelRequested(true);
     setActiveTab('matches');
   }, []);
 
@@ -541,15 +614,63 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
     setSelectedTeam(clean);
   }, []);
 
-  const handleOpenCompare = useCallback((initial = []) => {
-    const list = Array.isArray(initial)
-      ? initial.filter(Boolean)
-      : initial
-      ? [initial]
-      : [];
-    setCompareInitialTeams(list);
-    setIsCompareOpen(true);
-  }, []);
+  const handleToggleCompareTeam = useCallback(
+    (teamNumber) => {
+      if (isSharedCompare) {
+        onSharedToggleCompare(teamNumber);
+        return;
+      }
+      const clean = String(teamNumber || '').trim().toUpperCase();
+      if (!clean) return;
+      setLocalCompareTeams((prev) => {
+        if (prev.includes(clean)) {
+          return prev.filter((item) => item !== clean);
+        }
+        if (prev.length >= MAX_COMPARE_TEAMS) {
+          return [...prev.slice(1), clean];
+        }
+        return [...prev, clean];
+      });
+    },
+    [isSharedCompare, onSharedToggleCompare]
+  );
+
+  const handleOpenCompare = useCallback(
+    (initial = []) => {
+      const list = Array.isArray(initial)
+        ? initial.filter(Boolean)
+        : initial
+        ? [initial]
+        : [];
+      if (isSharedCompare) {
+        for (const item of list) {
+          const clean = String(item).trim().toUpperCase();
+          if (clean && !sharedCompareTeams.includes(clean)) {
+            onSharedToggleCompare(clean);
+          }
+        }
+        if (onOpenSeasonCompare) {
+          setSelectedTeam(null);
+          onOpenSeasonCompare();
+          return;
+        }
+      }
+      if (list.length > 0) {
+        setLocalCompareTeams((prev) => {
+          const merged = [...prev];
+          for (const item of list) {
+            const clean = String(item).trim().toUpperCase();
+            if (clean && !merged.includes(clean) && merged.length < MAX_COMPARE_TEAMS) {
+              merged.push(clean);
+            }
+          }
+          return merged;
+        });
+      }
+      setIsCompareOpen(true);
+    },
+    [isSharedCompare, sharedCompareTeams, onSharedToggleCompare, onOpenSeasonCompare]
+  );
 
   const handleToggleMute = () => {
     const next = !muted;
@@ -580,31 +701,32 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
   const locText = event?.location
     ? [event.location.venue, event.location.city, event.location.region, event.location.country]
         .filter(Boolean)
-        .join(', ')
+        .join(' · ')
     : '';
   const dateText = event ? formatDateRange(event.start, event.end, lang) : '';
+  const tierLabel = getEventTierLabel(event);
+  const robotEventsUrl = event?.sku
+    ? `https://www.robotevents.com/robot-competitions/vex-iq-competition/${encodeURIComponent(event.sku)}.html`
+    : '';
 
   const tabs = [
-    { id: 'matches', label: t.tabMatches, count: matches.length },
+    { id: 'overview', label: t.tabOverview, count: null },
+    { id: 'matches', label: t.tabMatches, count: kpis.totalNonPractice || matches.length },
     { id: 'rankings', label: t.tabRankings, count: rankings.length },
-    { id: 'skills', label: t.tabSkills, count: null },
+    { id: 'skills', label: t.tabSkills, count: normalizedSkills.length },
     { id: 'teams', label: t.tabTeams, count: teams.length },
     { id: 'awards', label: t.tabAwards, count: awards.length }
   ];
 
   if (loadingEvent) {
     return (
-      <div className="space-y-6 animate-pulse">
-        <div className="h-8 w-28 rounded-lg bg-warm-subtle" />
-        <div className="rounded-xl border border-warm-border bg-warm-surface p-6 space-y-3">
+      <div className="space-y-4 animate-pulse">
+        <div className="rounded-2xl border border-warm-border bg-warm-surface p-5 space-y-3">
+          <div className="h-4 w-40 rounded bg-warm-subtle" />
           <div className="h-7 w-2/3 rounded bg-warm-subtle" />
-          <div className="h-4 w-1/3 rounded bg-warm-subtle" />
+          <div className="h-4 w-1/2 rounded bg-warm-subtle" />
         </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="h-20 rounded-xl border border-warm-border bg-warm-surface" />
-          ))}
-        </div>
+        <div className="h-20 rounded-2xl border border-warm-border bg-warm-surface" />
       </div>
     );
   }
@@ -623,19 +745,17 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
 
         <div
           role="alert"
-          className="rounded-xl border border-status-danger/40 bg-warm-surface p-6 flex items-start gap-3 text-status-danger"
+          className="rounded-2xl border border-status-danger/40 bg-warm-surface p-6 flex items-start gap-3 text-status-danger"
         >
           <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <p className="font-medium text-sm">{error || t.notFound}</p>
-          </div>
+          <p className="font-medium text-sm">{error || t.notFound}</p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4 pb-16 sm:pb-8">
       {/* Active Queue Alert Banner */}
       {showAlertBanner && (
         <div
@@ -689,163 +809,179 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
         </div>
       )}
 
-      {/* Top Back Row */}
-      <div className="flex items-center justify-between gap-3">
-        <button
-          type="button"
-          onClick={onBack}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-warm-muted hover:text-warm-ink transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-          <span>{t.back}</span>
-        </button>
+      {/* Compact Unified Event Header Card */}
+      <header className="rounded-2xl border border-warm-border bg-warm-surface p-4 sm:p-5 space-y-3">
+        {/* Top Breadcrumb + Live Refresh Meta */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-1 font-medium text-warm-muted hover:text-terra-text transition-colors shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{t.back}</span>
+            </button>
+            {event.sku && (
+              <>
+                <span className="text-warm-muted/50" aria-hidden="true">/</span>
+                <button
+                  type="button"
+                  onClick={handleCopySku}
+                  className="inline-flex items-center gap-1 font-mono text-[11px] text-warm-muted hover:text-terra-text transition-colors"
+                >
+                  <span>{event.sku}</span>
+                  {copiedSku ? (
+                    <Check className="w-3 h-3 text-status-live" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3 h-3 opacity-60" aria-hidden="true" />
+                  )}
+                </button>
+              </>
+            )}
+          </nav>
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={handleToggleFavorite}
-            aria-label={isEventFavorited ? t.favoriteRemove : t.favoriteAdd}
-            aria-pressed={isEventFavorited}
-            title={isEventFavorited ? t.favoriteRemove : t.favoriteAdd}
-            className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-colors ${
-              isEventFavorited
-                ? 'bg-terra-soft text-terra-text border-terra-border'
-                : 'bg-warm-surface hover:bg-warm-subtle text-warm-muted hover:text-warm-ink border-warm-border'
-            }`}
-          >
-            <Star className={`w-4 h-4 ${isEventFavorited ? 'fill-current' : ''}`} aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleOpenCompare([])}
-            aria-label={t.compare}
-            title={t.compare}
-            className="h-9 px-2.5 rounded-lg border border-warm-border bg-warm-surface hover:bg-warm-subtle text-warm-muted hover:text-warm-ink flex items-center gap-1.5 text-xs font-medium transition-colors"
-          >
-            <GitCompareArrows className="w-4 h-4" aria-hidden="true" />
-            <span className="hidden sm:inline">{t.compare}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleExportIcs}
-            aria-label={t.downloadIcs}
-            title={t.downloadIcs}
-            className="h-9 px-2.5 rounded-lg border border-warm-border bg-warm-surface hover:bg-warm-subtle text-warm-muted hover:text-warm-ink flex items-center gap-1.5 text-xs font-medium transition-colors"
-          >
-            <Download className="w-4 h-4" aria-hidden="true" />
-            <span className="hidden sm:inline">.ics</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleManualRefresh}
-            disabled={loadingData}
-            aria-label={t.refresh}
-            className="h-9 px-3 rounded-lg border border-warm-border bg-warm-surface hover:bg-warm-subtle text-warm-ink flex items-center gap-1.5 text-xs font-medium disabled:opacity-50 transition-colors"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} aria-hidden="true" />
-            <span className="hidden sm:inline">{t.refresh}</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {isEventLive && !isInactivePaused && (
+              <span className="hidden sm:inline text-[11px] font-mono text-warm-muted">
+                {t.liveAutoRefresh}
+              </span>
+            )}
+            {lastUpdated && (
+              <span className="text-[11px] font-mono text-warm-muted">
+                {t.updatedAt(formatTime(lastUpdated))}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={loadingData}
+              aria-label={t.refresh}
+              title={t.refresh}
+              className="h-7 px-2.5 rounded-lg border border-warm-border bg-warm-bg hover:bg-warm-subtle text-warm-ink inline-flex items-center gap-1 text-xs font-medium disabled:opacity-50 transition-colors"
+            >
+              <RefreshCw className={`w-3 h-3 ${loadingData ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span className="hidden sm:inline">{t.refresh}</span>
+            </button>
+          </div>
         </div>
-      </div>
 
-      {/* Event Header Card */}
-      <div className="rounded-xl border border-warm-border bg-warm-surface p-5 sm:p-6 space-y-4">
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Metadata Chips */}
+        <div className="flex flex-wrap items-center gap-1.5">
           <span
-            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
               status === 'live'
-                ? 'bg-status-live/10 text-status-live border-status-live/25'
+                ? 'bg-status-live/12 text-status-live border-status-live/30'
                 : status === 'completed'
                 ? 'bg-warm-subtle text-warm-muted border-warm-border'
                 : 'bg-terra-soft text-terra-text border-terra-border'
             }`}
           >
             {status === 'live' && (
-              <span className="w-1.5 h-1.5 rounded-full bg-status-live" aria-hidden="true" />
+              <span className="w-1.5 h-1.5 rounded-full bg-status-live animate-pulse" aria-hidden="true" />
             )}
             <span>
-              {status === 'live'
-                ? t.live
-                : status === 'completed'
-                ? t.completed
-                : t.upcoming}
+              {status === 'live' ? t.live : status === 'completed' ? t.completed : t.upcoming}
             </span>
           </span>
 
-          {event.sku && (
-            <button
-              type="button"
-              onClick={handleCopySku}
-              className="inline-flex items-center gap-1 font-mono text-[11px] px-2 py-0.5 rounded bg-warm-subtle hover:bg-terra-soft text-warm-muted hover:text-terra-text border border-warm-border transition-colors"
-            >
-              <span>{event.sku}</span>
-              {copiedSku ? (
-                <Check className="w-3 h-3 text-status-live" aria-hidden="true" />
-              ) : (
-                <Copy className="w-3 h-3 opacity-70" aria-hidden="true" />
-              )}
-            </button>
-          )}
+          <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-warm-subtle text-warm-ink border border-warm-border">
+            VIQRC · Level Up
+          </span>
 
-          {isEventLive && !isInactivePaused && (
-            <span className="text-[11px] font-mono text-warm-muted">
-              {t.liveAutoRefresh}
-            </span>
-          )}
-
-          {lastUpdated && (
-            <span className="text-[11px] font-mono text-warm-muted ml-auto">
-              {t.updatedAt(formatTime(lastUpdated))}
-            </span>
-          )}
-        </div>
-
-        <h1 className="font-serif text-2xl sm:text-3xl font-semibold tracking-tight text-warm-ink leading-tight">
-          {event.name}
-        </h1>
-
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm text-warm-muted">
           {dateText && (
-            <span className="inline-flex items-center gap-1.5">
-              <Calendar className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono tabular-nums bg-warm-bg text-warm-muted border border-warm-border">
+              <Calendar className="w-3 h-3" aria-hidden="true" />
               <span>{dateText}</span>
             </span>
           )}
-          {locText && (
-            <span className="inline-flex items-center gap-1.5">
-              <MapPin className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{locText}</span>
+
+          {tierLabel && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-terra-soft text-terra-text border border-terra-border">
+              {tierLabel}
+            </span>
+          )}
+
+          {showDivisionNav && selectedDivision && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-terra text-white">
+              {selectedDivision.name}
             </span>
           )}
         </div>
 
-        {/* Division Pills */}
-        {divisions.length > 1 && (
-          <div className="pt-2 border-t border-warm-border flex flex-wrap items-center gap-1.5">
-            {divisions.map((div) => {
-              const active = div.id === selectedDivisionId;
-              return (
-                <button
-                  key={div.id}
-                  type="button"
-                  onClick={() => handleDivisionSelect(div.id)}
-                  aria-pressed={active}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                    active
-                      ? 'bg-terra-soft text-terra-text border-terra-border'
-                      : 'bg-warm-subtle/60 text-warm-muted hover:text-warm-ink hover:bg-warm-subtle border-transparent'
-                  }`}
-                >
-                  {div.name}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+        {/* Event Title & Location */}
+        <div className="space-y-1">
+          <h1 className="font-serif text-xl sm:text-3xl font-semibold tracking-tight text-warm-ink leading-tight">
+            {event.name}
+          </h1>
+          {locText && (
+            <p className="inline-flex items-start gap-1.5 text-xs sm:text-sm text-warm-muted">
+              <MapPin className="w-3.5 h-3.5 shrink-0 mt-0.5 opacity-75" aria-hidden="true" />
+              <span>{locText}</span>
+            </p>
+          )}
+        </div>
+
+        {/* Inline Utility Action Row */}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleToggleFavorite}
+            aria-label={isEventFavorited ? t.favoriteRemove : t.favoriteAdd}
+            aria-pressed={isEventFavorited}
+            className={`h-8 px-3 rounded-lg border inline-flex items-center gap-1.5 text-xs font-medium transition-colors ${
+              isEventFavorited
+                ? 'bg-terra-soft text-terra-text border-terra-border'
+                : 'bg-warm-bg hover:bg-warm-subtle text-warm-ink border-warm-border'
+            }`}
+          >
+            <Star className={`w-3.5 h-3.5 ${isEventFavorited ? 'fill-current' : ''}`} aria-hidden="true" />
+            <span>{isEventFavorited ? t.favorited : t.favorite}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportIcs}
+            aria-label={t.downloadIcs}
+            className="h-8 px-3 rounded-lg border border-warm-border bg-warm-bg hover:bg-warm-subtle text-warm-ink inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
+          >
+            <Calendar className="w-3.5 h-3.5 text-warm-muted" aria-hidden="true" />
+            <span>{t.downloadIcs}</span>
+          </button>
+
+          {robotEventsUrl && (
+            <a
+              href={robotEventsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="h-8 px-3 rounded-lg border border-warm-border bg-warm-bg hover:bg-warm-subtle text-warm-ink inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-warm-muted" aria-hidden="true" />
+              <span>{t.openRobotEvents}</span>
+            </a>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setQueuePanelRequested((prev) => (activeTab === 'matches' ? !prev : true));
+              setActiveTab('matches');
+            }}
+            className={`h-8 px-3 rounded-lg border inline-flex items-center gap-1.5 text-xs font-medium transition-colors ${
+              queueConfig?.enabled && queueConfig?.teamNumber
+                ? 'bg-terra-soft text-terra-text border-terra-border'
+                : 'bg-warm-bg hover:bg-warm-subtle text-warm-ink border-warm-border'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>
+              {queueConfig?.enabled && queueConfig?.teamNumber
+                ? `${t.queueAlert}: ${queueConfig.teamNumber}`
+                : t.queueAlert}
+            </span>
+          </button>
+        </div>
+      </header>
 
       {/* Partial Data Warning */}
       {partialWarning && (
@@ -867,77 +1003,116 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
         </div>
       )}
 
-      {/* Compact 4-Stat KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-xl border border-warm-border bg-warm-surface px-4 py-3.5">
-          <div className="text-xs text-warm-muted font-medium">{t.kpiTeams}</div>
-          <div className="mt-1 text-2xl font-mono font-semibold tabular-nums text-warm-ink">
-            {kpis.teamsCount}
+      {/* Primary 6-Tab Navigation Strip */}
+      <div className="space-y-2.5">
+        <div className="overflow-x-auto pb-0.5 -mx-1 px-1">
+          <div
+            role="tablist"
+            aria-label="Event sections"
+            className="inline-flex items-center gap-1 p-1 rounded-xl bg-warm-subtle border border-warm-border min-w-max"
+          >
+            {tabs.map((tab) => {
+              const isSelected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  ref={(el) => {
+                    if (el) tabRefs.current.set(tab.id, el);
+                    else tabRefs.current.delete(tab.id);
+                  }}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`relative px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    isSelected
+                      ? 'bg-warm-surface text-warm-ink shadow-xs border border-warm-border'
+                      : 'text-warm-muted hover:text-warm-ink border border-transparent'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {tab.count != null && tab.count > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md font-mono text-[11px] tabular-nums leading-none ${
+                        isSelected
+                          ? 'bg-terra-soft text-terra-text'
+                          : 'bg-warm-surface/70 text-warm-muted'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
+                  {isSelected && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-x-3 -bottom-px h-0.5 rounded-full bg-terra"
+                    />
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        <div className="rounded-xl border border-warm-border bg-warm-surface px-4 py-3.5">
-          <div className="text-xs text-warm-muted font-medium">{t.kpiQuals}</div>
-          <div className="mt-1 text-2xl font-mono font-semibold tabular-nums text-warm-ink">
-            {kpis.qualsPlayed}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-warm-border bg-warm-surface px-4 py-3.5">
-          <div className="text-xs text-warm-muted font-medium">{t.kpiAvg}</div>
-          <div className="mt-1 text-2xl font-mono font-semibold tabular-nums text-warm-ink">
-            {kpis.avgScore}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-warm-border bg-warm-surface px-4 py-3.5">
-          <div className="text-xs text-warm-muted font-medium">{t.kpiHigh}</div>
-          <div className="mt-1 text-2xl font-mono font-semibold tabular-nums text-terra-text">
-            {kpis.highScore}
-          </div>
-        </div>
-      </div>
-
-      {/* Primary 5-Tab Bar */}
-      <div className="border-b border-warm-border overflow-x-auto">
-        <div role="tablist" aria-label="Event sections" className="flex items-center gap-1 min-w-max">
-          {tabs.map((tab) => {
-            const isSelected = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                onClick={() => setActiveTab(tab.id)}
-                className={`relative px-4 py-2.5 text-sm font-medium inline-flex items-center gap-1.5 transition-colors border-b-2 -mb-px ${
-                  isSelected
-                    ? 'border-terra text-terra-text'
-                    : 'border-transparent text-warm-muted hover:text-warm-ink'
-                }`}
-              >
-                <span>{tab.label}</span>
-                {tab.count != null && tab.count > 0 && (
-                  <span className="font-mono text-xs tabular-nums opacity-75">
-                    {tab.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+        {/* Scoped Division Selector — strictly on Matches & Rankings */}
+        {showDivisionNav && (
+          <nav
+            aria-label="Divisions"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {divisions.map((div) => {
+              const active = div.id === selectedDivisionId;
+              return (
+                <button
+                  key={div.id}
+                  type="button"
+                  onClick={() => handleDivisionSelect(div.id)}
+                  aria-current={active ? 'page' : undefined}
+                  aria-pressed={active}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    active
+                      ? 'bg-terra text-white border-terra shadow-xs'
+                      : 'bg-warm-surface text-warm-muted hover:text-warm-ink hover:bg-warm-subtle border-warm-border'
+                  }`}
+                >
+                  {div.name}
+                </button>
+              );
+            })}
+          </nav>
+        )}
       </div>
 
       {/* Active Tab Panel */}
       <div role="tabpanel">
+        {activeTab === 'overview' && (
+          <OverviewTab
+            event={event}
+            status={status}
+            divisions={divisions}
+            matches={matches}
+            rankings={rankings}
+            skills={skills}
+            teams={teams}
+            awards={awards}
+            finalists={finalists}
+            kpis={kpis}
+            onSelectTeam={handleSelectTeam}
+            onNavigateTab={setActiveTab}
+            onSelectDivisionAndTab={handleSelectDivisionAndTab}
+            lang={lang}
+          />
+        )}
+
         {activeTab === 'matches' && (
           <MatchesTab
             matches={matches}
             teams={teams}
-            event={event}
             queueConfig={queueConfig}
             onChangeQueueConfig={handleChangeQueueConfig}
             onSelectTeam={handleSelectTeam}
+            queuePanelOpen={queuePanelRequested}
+            onToggleQueuePanel={() => setQueuePanelRequested((prev) => !prev)}
             lang={lang}
           />
         )}
@@ -947,7 +1122,12 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
             rankings={rankings}
             teams={teams}
             matches={matches}
+            skills={skills}
             oprMap={oprMap}
+            teamQualStats={teamQualStats}
+            finalists={finalists}
+            compareTeams={compareTeams}
+            onToggleCompareTeam={handleToggleCompareTeam}
             event={event}
             division={selectedDivision}
             onSelectTeam={handleSelectTeam}
@@ -971,6 +1151,8 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
             rankings={rankings}
             skills={skills}
             oprMap={oprMap}
+            compareTeams={compareTeams}
+            onToggleCompareTeam={handleToggleCompareTeam}
             onSelectTeam={handleSelectTeam}
             lang={lang}
           />
@@ -979,11 +1161,47 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
         {activeTab === 'awards' && (
           <AwardsTab
             awards={awards}
+            teams={teams}
             onSelectTeam={handleSelectTeam}
             lang={lang}
           />
         )}
       </div>
+
+      {/* Floating Bottom Compare Dock (standalone mode; LiveEvents renders shared dock) */}
+      {!isSharedCompare && compareTeams.length > 0 && !isCompareOpen && (
+        <div
+          role="region"
+          aria-label={t.compareTeams}
+          className="fixed bottom-20 sm:bottom-5 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-warm-border bg-warm-surface/95 backdrop-blur-md shadow-lg px-2.5 py-2 flex items-center gap-1.5 flex-wrap justify-center"
+        >
+          {compareTeams.map((num) => (
+            <span
+              key={num}
+              className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-lg bg-warm-subtle border border-warm-border font-mono tabular-nums text-xs font-semibold text-warm-ink"
+            >
+              <span>{num}</span>
+              <button
+                type="button"
+                onClick={() => handleToggleCompareTeam(num)}
+                aria-label={`Remove ${num}`}
+                className="p-0.5 rounded hover:bg-warm-bg text-warm-muted hover:text-warm-ink transition-colors"
+              >
+                <X className="w-3 h-3" aria-hidden="true" />
+              </button>
+            </span>
+          ))}
+
+          <button
+            type="button"
+            onClick={() => setIsCompareOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-terra hover:bg-terra-hover text-white text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            <Scale className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{t.compare} ({compareTeams.length})</span>
+          </button>
+        </div>
+      )}
 
       {/* Team Profile Slide-Over */}
       <TeamProfileDrawer
@@ -998,7 +1216,16 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
         teams={teams}
         awards={awards}
         oprMap={oprMap}
+        teamQualStats={teamQualStats}
         onSelectTeam={handleSelectTeam}
+        onOpenFullProfile={
+          onOpenFullTeamProfile
+            ? (teamNum) => {
+                setSelectedTeam(null);
+                onOpenFullTeamProfile(teamNum);
+              }
+            : null
+        }
         onOpenCompare={handleOpenCompare}
         onSetQueueAlertTeam={handleSetQueueAlertTeam}
         lang={lang}
@@ -1008,7 +1235,7 @@ export default function EventHub({ eventId, initialEvent = null, onBack, lang = 
       <TeamCompareModal
         isOpen={isCompareOpen}
         onClose={() => setIsCompareOpen(false)}
-        initialTeams={compareInitialTeams}
+        initialTeams={compareTeams}
         teams={teams}
         rankings={rankings}
         skills={skills}

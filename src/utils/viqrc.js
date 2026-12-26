@@ -371,18 +371,11 @@ export function deriveMatchesPlayed(rankingRow, scoredQualMatches = [], teamNumb
     return row.played;
   }
 
-  const avg = Number(row.average_points);
-  const total = Number(row.total_points);
-  if (Number.isFinite(avg) && avg > 0 && Number.isFinite(total) && total > 0) {
-    return Math.round(total / avg);
-  }
-
   const target = cleanToken(teamNumber || resolveTeamNumber(row.team, row));
   if (target && Array.isArray(scoredQualMatches) && scoredQualMatches.length > 0) {
     let count = 0;
     for (const match of scoredQualMatches) {
       if (!match || typeof match !== 'object') continue;
-      // Support both raw RobotEvents matches and pre-extracted cooperative matches
       const scored = typeof match.isScored === 'boolean' ? match.isScored : isMatchScored(match);
       const roundType = match.roundType || classifyMatchRound(match);
       if (!scored || roundType !== 'qual') continue;
@@ -400,8 +393,246 @@ export function deriveMatchesPlayed(rankingRow, scoredQualMatches = [], teamNumb
     if (count > 0) return count;
   }
 
+  const avg = Number(row.average_points);
+  const total = Number(row.total_points);
+  if (Number.isFinite(avg) && avg > 0 && Number.isFinite(total) && total > 0) {
+    return Math.round(total / avg);
+  }
+
   const wins = Number(row.wins) || 0;
   const losses = Number(row.losses) || 0;
   const ties = Number(row.ties) || 0;
   return wins + losses + ties;
+}
+
+/**
+ * Detects whether a RobotEvents tournament is canceled, checking both explicit
+ * upstream flags and title wording (e.g., "CANCELLED" or "Canceled").
+ *
+ * @param {Object|null} event
+ * @returns {boolean}
+ */
+export function isEventCancelled(event) {
+  if (!event || typeof event !== 'object') return false;
+  if (event.canceled === true || event.cancelled === true) return true;
+  if (/cancell?ed/i.test(String(event.event_status || ''))) return true;
+  if (/\bcancell?ed\b/i.test(String(event.name || ''))) return true;
+  return false;
+}
+
+const NICE_BUCKET_STEPS = [10, 15, 20, 25, 30, 40, 50, 60, 75, 100];
+
+/**
+ * Computes a score-distribution histogram across scored Teamwork qualification
+ * matches (falling back to all scored non-practice matches if no quals exist).
+ *
+ * @param {Array<Object>} [matches=[]]
+ * @param {number} [targetBuckets=10]
+ * @returns {{
+ *   buckets: Array<{ min: number, max: number, count: number, label: string }>,
+ *   maxCount: number,
+ *   maxScore: number,
+ *   totalMatches: number
+ * }}
+ */
+export function computeScoreDistribution(matches = [], targetBuckets = 10) {
+  if (!Array.isArray(matches) || matches.length === 0) {
+    return { buckets: [], maxCount: 0, maxScore: 0, totalMatches: 0 };
+  }
+
+  const parsed = matches.map((m) => extractCooperativeMatch(m));
+  let pool = parsed.filter((m) => m.isScored && m.roundType === 'qual');
+  if (pool.length === 0) {
+    pool = parsed.filter((m) => m.isScored && m.roundType !== 'practice');
+  }
+  if (pool.length === 0) {
+    return { buckets: [], maxCount: 0, maxScore: 0, totalMatches: 0 };
+  }
+
+  const scores = pool.map((m) => m.score);
+  const highest = Math.max(...scores, 1);
+  const rawStep = highest / Math.max(4, targetBuckets);
+  const step =
+    NICE_BUCKET_STEPS.find((s) => s >= rawStep) ||
+    Math.ceil(rawStep / 25) * 25;
+
+  const bucketCount = Math.max(4, Math.ceil((highest + 1) / step));
+  const upperBound = bucketCount * step;
+
+  const buckets = Array.from({ length: bucketCount }, (_, idx) => {
+    const min = idx * step;
+    const max = idx === bucketCount - 1 ? upperBound : (idx + 1) * step - 1;
+    return {
+      min,
+      max,
+      count: 0,
+      label: `${min}–${max}`
+    };
+  });
+
+  for (const score of scores) {
+    const clamped = Math.max(0, score);
+    const idx = Math.min(bucketCount - 1, Math.floor(clamped / step));
+    buckets[idx].count += 1;
+  }
+
+  const maxCount = buckets.reduce((acc, b) => Math.max(acc, b.count), 0);
+
+  return {
+    buckets,
+    maxCount,
+    maxScore: upperBound,
+    totalMatches: scores.length
+  };
+}
+
+/**
+ * Computes the 90th-percentile score threshold for highlighting "Top 10%"
+ * matches. Returns null when fewer than 5 scored non-practice matches exist.
+ *
+ * @param {Array<Object>} [matches=[]]
+ * @returns {number|null}
+ */
+export function computeTop10Threshold(matches = []) {
+  if (!Array.isArray(matches) || matches.length === 0) return null;
+  const scores = matches
+    .map((m) => extractCooperativeMatch(m))
+    .filter((m) => m.isScored && m.roundType !== 'practice')
+    .map((m) => m.score)
+    .sort((a, b) => a - b);
+
+  if (scores.length < 5) return null;
+  const idx = Math.floor(0.9 * (scores.length - 1));
+  return scores[idx];
+}
+
+/**
+ * Computes per-team qualification low score, official VIQRC dropped lowest
+ * matches (`Math.floor(qualPlayed / 4)`), and chronological score series
+ * (quals + finals) for trajectory charts.
+ *
+ * @param {Array<Object>} [matches=[]]
+ * @returns {Map<string, {
+ *   lowScore: number|null,
+ *   dropped: Array<{ label: string, score: number }>,
+ *   series: Array<{ label: string, score: number, roundType: 'qual'|'finals' }>,
+ *   qualCount: number
+ * }>}
+ */
+export function computeTeamQualStats(matches = []) {
+  const result = new Map();
+  if (!Array.isArray(matches) || matches.length === 0) return result;
+
+  const perTeam = new Map();
+  let order = 0;
+
+  for (const raw of matches) {
+    const parsed = extractCooperativeMatch(raw);
+    if (!parsed.isScored || parsed.roundType === 'practice') continue;
+
+    order += 1;
+    const shortLabel =
+      parsed.roundType === 'finals'
+        ? `F${parsed.matchnum ?? order}`
+        : `Q${parsed.matchnum ?? order}`;
+
+    for (const tm of parsed.teams) {
+      if (!tm.number) continue;
+      if (!perTeam.has(tm.number)) {
+        perTeam.set(tm.number, { quals: [], series: [] });
+      }
+      const rec = perTeam.get(tm.number);
+      rec.series.push({
+        label: shortLabel,
+        score: parsed.score,
+        roundType: parsed.roundType
+      });
+      if (parsed.roundType === 'qual') {
+        rec.quals.push({
+          label: shortLabel,
+          score: parsed.score,
+          order
+        });
+      }
+    }
+  }
+
+  for (const [teamNumber, rec] of perTeam.entries()) {
+    const qualCount = rec.quals.length;
+    const dropCount = Math.floor(qualCount / 4);
+    const sortedAsc = [...rec.quals].sort((a, b) =>
+      a.score !== b.score ? a.score - b.score : a.order - b.order
+    );
+
+    result.set(teamNumber, {
+      lowScore: sortedAsc.length > 0 ? sortedAsc[0].score : null,
+      dropped: sortedAsc.slice(0, dropCount).map(({ label, score }) => ({ label, score })),
+      series: rec.series,
+      qualCount
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Ranks scored VIQRC Finals alliances descending by highest finals score,
+ * enriching each team with its resolved team name.
+ *
+ * @param {Array<Object>} [matches=[]]
+ * @param {Array<Object>} [teams=[]]
+ * @returns {Array<{
+ *   rank: number,
+ *   score: number,
+ *   matchName: string,
+ *   teams: Array<{ number: string, name: string }>
+ * }>}
+ */
+export function computeFinalistRankings(matches = [], teams = []) {
+  if (!Array.isArray(matches) || matches.length === 0) return [];
+
+  const nameByNumber = new Map();
+  if (Array.isArray(teams)) {
+    for (const tm of teams) {
+      const num = resolveTeamNumber(tm);
+      if (num) {
+        nameByNumber.set(num, tm.team_name || tm.name || '');
+      }
+    }
+  }
+
+  const byAlliance = new Map();
+
+  for (const raw of matches) {
+    const parsed = extractCooperativeMatch(raw);
+    if (!parsed.isScored || parsed.roundType !== 'finals' || parsed.teams.length === 0) {
+      continue;
+    }
+
+    const allianceKey = parsed.teams
+      .map((t) => t.number)
+      .sort()
+      .join('+');
+
+    const enrichedTeams = parsed.teams.map((t) => ({
+      number: t.number,
+      name: nameByNumber.get(t.number) || (t.name !== t.number ? t.name : '')
+    }));
+
+    const existing = byAlliance.get(allianceKey);
+    if (!existing || parsed.score > existing.score) {
+      byAlliance.set(allianceKey, {
+        score: parsed.score,
+        matchName: parsed.name || '',
+        teams: enrichedTeams
+      });
+    }
+  }
+
+  return Array.from(byAlliance.values())
+    .sort((a, b) => b.score - a.score)
+    .map((item, idx) => ({
+      rank: idx + 1,
+      ...item
+    }));
 }
